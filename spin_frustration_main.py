@@ -8,7 +8,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import AutoMinorLocator
 
-from spin_frustration_updated import Bond, CouplingScanResult, SpinSystem
+from spin_frustration_updated import (
+    Bond,
+    CouplingScanResult,
+    SpinSystem,
+    _validate_site_index,
+    _validate_tolerance,
+)
 
 
 K_B_BY_ENERGY_UNIT = {
@@ -41,8 +47,8 @@ def resolve_k_b(k_B: Optional[float], *, energy_unit: str = DEFAULT_K_B_UNIT) ->
     """
     if k_B is not None:
         value = float(k_B)
-        if value <= 0:
-            raise ValueError("k_B must be positive.")
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("k_B must be finite and positive.")
         return value
 
     unit_key = str(energy_unit).strip().lower()
@@ -104,7 +110,7 @@ def plot_coupling_scan(
     show_reference_bond_only=False,
     reference_J=None,
     reference_D=None,
-    frustration_definition="projector",
+    frustration_definition=None,
     compare_with=None,
     mode="per_bond",
     xlabel=None,
@@ -128,8 +134,9 @@ def plot_coupling_scan(
         Precomputed scan.
     system, bond, j_values, scan_values, scan_param
         Used only when ``scan`` is None.
-    frustration_definition : {"projector", "energy"}
-        Definition used for the main scan when the scan is built internally.
+    frustration_definition : {"projector", "energy"} or None
+        Defaults to the precomputed scan's definition, or "projector" when
+        building a scan internally.
     compare_with : {"projector", "energy"} or None
         If given, compute a second scan and overlay it for comparison.
     mode : str
@@ -186,6 +193,10 @@ def plot_coupling_scan(
             ms_tol=ms_tol,
         )
 
+    if frustration_definition is None:
+        frustration_definition = scan.definition if scan is not None else "projector"
+    else:
+        frustration_definition = str(frustration_definition).strip().lower()
     primary = _make_scan(frustration_definition)
     secondary = None
     if compare_with is not None:
@@ -1040,6 +1051,11 @@ def plot_bond_population_scan(
 
 @dataclass
 class KahnPopulationScanResult:
+    """Site populations and the selected Ms sector at every scan point.
+
+    ``ms_target`` retains the final selected sector for compatibility;
+    ``ms_targets`` records the full sequence, including ground-state crossings.
+    """
     scanned_bond: Tuple[int, int]
     bond_index: int
     j_values: np.ndarray
@@ -1048,6 +1064,8 @@ class KahnPopulationScanResult:
     temperature: float
     site_populations: Dict[int, np.ndarray]
     sector_ground_energies: np.ndarray
+    ms_targets: Optional[np.ndarray] = None
+    g_factor: float = 2.0
 
 
 def _kahn_unique_ms_values(system: SpinSystem) -> np.ndarray:
@@ -1072,6 +1090,8 @@ def infer_kahn_ms_target(
     natural zero-field proxy for the component selected by a positive Zeeman field
     within the ground multiplet.
     """
+    eig_tol = _validate_tolerance(eig_tol, "eig_tol")
+    ms_tol = _validate_tolerance(ms_tol, "ms_tol")
     if not system.commutes_with_total_sz(tol=10 * ms_tol):
         raise ValueError(
             "Cannot infer a Kahn Ms sector because this Hamiltonian does not "
@@ -1126,6 +1146,16 @@ def kahn_spin_populations(
     sector_ground_energy : float
         Lowest energy in that sector.
     """
+    eig_tol = _validate_tolerance(eig_tol, "eig_tol")
+    ms_tol = _validate_tolerance(ms_tol, "ms_tol")
+    temperature = float(temperature)
+    if not np.isfinite(temperature) or temperature < 0:
+        raise ValueError("temperature must be finite and non-negative.")
+    g_factor = float(g_factor)
+    if not np.isfinite(g_factor):
+        raise ValueError("g_factor must be finite.")
+    k_B_value = resolve_k_b(k_B, energy_unit=k_B_unit)
+
     if not system.commutes_with_total_sz(tol=10 * ms_tol):
         raise ValueError(
             "Kahn spin populations require a conserved total S^z in this helper."
@@ -1134,47 +1164,49 @@ def kahn_spin_populations(
     if selected_sites is None:
         selected_sites = tuple(range(system.n_sites))
     else:
-        selected_sites = tuple(int(i) for i in selected_sites)
-
-    for site in selected_sites:
-        if not (0 <= site < system.n_sites):
-            raise IndexError(f"Site index {site} is out of range for this system.")
+        selected_sites = tuple(_validate_site_index(i, system.n_sites) for i in selected_sites)
 
     if ms_target is None:
         ms_target = infer_kahn_ms_target(system, eig_tol=eig_tol, ms_tol=ms_tol)
     ms_target = float(ms_target)
+    if not np.isfinite(ms_target):
+        raise ValueError("ms_target must be finite.")
 
     H = system.hamiltonian()
     Hblk, idx = system.restrict_to_ms(H, ms_target, tol=10 * ms_tol)
+    if idx.size == 0:
+        raise ValueError(f"Ms sector {ms_target:g} is absent from this system.")
     evals, evecs = np.linalg.eigh(Hblk)
     evals = np.asarray(np.real_if_close(evals), dtype=float)
     evecs = np.asarray(evecs, dtype=complex)
 
     E0 = float(evals[0])
-    if temperature <= 0:
+    if temperature == 0:
         state_idx = np.where(np.abs(evals - E0) < eig_tol)[0]
         weights = np.full(state_idx.size, 1.0 / state_idx.size, dtype=float)
     else:
-        k_B_value = resolve_k_b(k_B, energy_unit=k_B_unit)
-        beta = 1.0 / (k_B_value * float(temperature))
-        shifted = evals - np.min(evals)
-        boltz = np.exp(-beta * shifted)
+        shifted = evals - E0
+        boltz = np.ones_like(shifted)
+        excited = shifted > 0
+        # Form positive energy ratios in log space so k_B*T cannot underflow
+        # and turn the ground state's Boltzmann weight into 0/0.
+        with np.errstate(over="ignore", under="ignore"):
+            log_ratios = np.log(shifted[excited]) - math.log(k_B_value) - math.log(temperature)
+            boltz[excited] = np.exp(-np.exp(log_ratios))
         Z = np.sum(boltz)
-        if Z <= 0:
+        if not np.isfinite(Z) or Z <= 0:
             raise RuntimeError("Invalid partition function in Kahn population average.")
         state_idx = np.arange(evals.size)
         weights = boltz / Z
 
+    # Sz is diagonal in the product basis, so the sector's diagonal density
+    # suffices; avoid embedding every eigenvector and multiplying full matrices.
+    basis_probabilities = np.abs(evecs[:, state_idx]) ** 2 @ weights
+    basis_indices = np.unravel_index(idx, system.dims)
     populations: Dict[int, float] = {}
     for site in selected_sites:
-        Sz = system.space.site_operator(site, "z")
-        value = 0.0
-        for w, k in zip(weights, state_idx):
-            psi = system._embed_sector_vector(evecs[:, k], idx, system.total_dim)
-            norm = np.vdot(psi, psi).real
-            exp_val = (np.vdot(psi, Sz @ psi) / norm).real
-            value += float(w) * float(exp_val)
-        populations[site] = float(g_factor) * value
+        local_ms = system.spins[site] - basis_indices[site]
+        populations[site] = float(g_factor * np.dot(local_ms, basis_probabilities))
 
     return populations, ms_target, E0
 
@@ -1191,6 +1223,8 @@ def _resolve_reference_coupling(
     Determine the fixed J used in the ratio p = J'/J.
     """
     if reference_J is not None:
+        if not np.isfinite(reference_J):
+            raise ValueError("reference_J must be finite.")
         if abs(reference_J) <= tol:
             raise ValueError("reference_J must be non-zero.")
         return float(reference_J)
@@ -1244,14 +1278,16 @@ def scan_kahn_spin_populations(
     Note: Kahn's definition is site-based, not bond-based.
     """
     bond_index, target_bond = system._resolve_bond_reference(bond)
-    j_values = np.asarray(j_values, dtype=float)
+    j_values = np.array(j_values, dtype=float, copy=True)
     if j_values.ndim != 1 or j_values.size == 0:
         raise ValueError("j_values must be a non-empty 1D sequence.")
+    if not np.all(np.isfinite(j_values)):
+        raise ValueError("j_values must contain only finite values.")
 
     if selected_sites is None:
         selected_sites = tuple(range(system.n_sites))
     else:
-        selected_sites = tuple(int(i) for i in selected_sites)
+        selected_sites = tuple(_validate_site_index(i, system.n_sites) for i in selected_sites)
 
     J_ref = _resolve_reference_coupling(
         system,
@@ -1263,7 +1299,7 @@ def scan_kahn_spin_populations(
     ratio_values = j_values / J_ref
     site_series = {site: np.empty(j_values.size, dtype=float) for site in selected_sites}
     sector_ground_energies = np.empty(j_values.size, dtype=float)
-    chosen_ms: Optional[float] = None
+    ms_targets = np.empty(j_values.size, dtype=float)
     resolved_k_B = resolve_k_b(k_B, energy_unit=k_B_unit)
 
     for k, Jprime in enumerate(j_values):
@@ -1279,11 +1315,7 @@ def scan_kahn_spin_populations(
             eig_tol=eig_tol,
             ms_tol=ms_tol,
         )
-        if chosen_ms is None:
-            chosen_ms = float(used_ms)
-        elif ms_target is None and abs(float(used_ms) - float(chosen_ms)) > 10 * ms_tol:
-            # keep the physically selected sector point-by-point, but warn via value change
-            chosen_ms = float(used_ms)
+        ms_targets[k] = used_ms
         sector_ground_energies[k] = E0_sector
         for site, value in pops.items():
             site_series[site][k] = value
@@ -1293,10 +1325,12 @@ def scan_kahn_spin_populations(
         bond_index=bond_index,
         j_values=j_values,
         ratio_values=ratio_values,
-        ms_target=float(chosen_ms if chosen_ms is not None else 0.0),
+        ms_target=float(ms_targets[-1]),
         temperature=float(temperature),
         site_populations=site_series,
         sector_ground_energies=sector_ground_energies,
+        ms_targets=ms_targets,
+        g_factor=float(g_factor),
     )
 
 
@@ -1385,10 +1419,10 @@ def plot_kahn_spin_population_scan(
         i, j = scan.scanned_bond
         xlabel = rf"$J'_{{{i}{j}}}/J$"
     if ylabel is None:
-        ylabel = rf"Kahn spin population $P_i = {g_factor:g}\,\langle S_i^z \rangle$"
+        ylabel = rf"Kahn spin population $P_i = {scan.g_factor:g}\,\langle S_i^z \rangle$"
     if title is None:
-        if temperature > 0:
-            title = rf"Kahn site populations vs $J'/J$ at $T={temperature:g}$"
+        if scan.temperature > 0:
+            title = rf"Kahn site populations vs $J'/J$ at $T={scan.temperature:g}$"
         else:
             title = r"Kahn site populations vs $J'/J$"
 
@@ -1552,15 +1586,23 @@ def state_quantum_numbers(
     }
     kahn_populations = {site: 2.0 * val for site, val in local_sz.items()}
 
+    residual_tol = math.sqrt(max(tol, 1e-16))
+    is_s_eigenstate = bool(
+        S is not None and s_residual is not None and s_residual < residual_tol
+    )
+    is_ms_eigenstate = bool(
+        Ms is not None and ms_residual is not None and ms_residual < residual_tol
+    )
+
     return {
-        "S": S,
-        "Ms": Ms,
+        "S": S if is_s_eigenstate else None,
+        "Ms": Ms if is_ms_eigenstate else None,
         "S2_expectation": s2_exp,
         "Sz_expectation": sz_exp,
         "S2_variance": s2_var,
         "Sz_variance": sz_var,
-        "is_S_eigenstate": bool(S is not None and s_residual is not None and s_residual < math.sqrt(max(tol, 1e-16))),
-        "is_Ms_eigenstate": bool(Ms is not None and ms_residual is not None and ms_residual < math.sqrt(max(tol, 1e-16))),
+        "is_S_eigenstate": is_s_eigenstate,
+        "is_Ms_eigenstate": is_ms_eigenstate,
         "S_residual_norm": s_residual,
         "Ms_residual_norm": ms_residual,
         "local_sz": local_sz,

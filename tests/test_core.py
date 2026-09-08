@@ -1,0 +1,256 @@
+"""Physical identities and regression checks for the exact-diagonalization core."""
+
+import unittest
+from itertools import permutations
+
+import numpy as np
+from numpy.testing import assert_allclose
+
+from spin_frustration_updated import Bond, SpinHilbertSpace, SpinSystem, spin_matrices
+
+
+def product_operator(space, operators):
+    """Independent reference in the natural product basis."""
+    result = np.ones((1, 1), dtype=complex)
+    for site, dim in enumerate(space.dims):
+        result = np.kron(result, operators.get(site, np.eye(dim)))
+    return result
+
+
+def reference_hamiltonian(system):
+    result = np.zeros((system.total_dim, system.total_dim), dtype=complex)
+    for bond in system.bonds:
+        left = spin_matrices(system.spins[bond.i])[1:]
+        right = spin_matrices(system.spins[bond.j])[1:]
+        for a in range(3):
+            result += bond.J * product_operator(system.space, {bond.i: left[a], bond.j: right[a]})
+        for d, a, b in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+            result += bond.D[d] * (
+                product_operator(system.space, {bond.i: left[a], bond.j: right[b]})
+                - product_operator(system.space, {bond.i: left[b], bond.j: right[a]})
+            )
+    return result
+
+
+class SpinOperatorTests(unittest.TestCase):
+    def test_su2_algebra_and_casimir(self):
+        for spin in (0, .5, 1, 1.5, 2):
+            with self.subTest(spin=spin):
+                identity, sx, sy, sz = spin_matrices(spin)
+                assert_allclose(sx @ sy - sy @ sx, 1j * sz, atol=1e-14)
+                assert_allclose(sx @ sx + sy @ sy + sz @ sz, spin * (spin + 1) * identity, atol=1e-14)
+                for matrix in (sx, sy, sz):
+                    self.assertEqual(matrix.shape, identity.shape)
+                    assert_allclose(matrix, matrix.conj().T)
+
+    def test_spin_validation_and_canonicalization(self):
+        for spin in (-.5, .500001, 1.1, np.nan, np.inf):
+            with self.subTest(spin=spin), self.assertRaises(ValueError):
+                spin_matrices(spin)
+        space = SpinHilbertSpace([.5 + 1e-12])
+        self.assertEqual(space.spins, (.5,))
+        self.assertEqual(space.dims, (2,))
+        for matrix in spin_matrices(.5 + 1e-12):
+            self.assertEqual(matrix.shape, (2, 2))
+
+    def test_identity_for_every_ordered_mixed_spin_pair(self):
+        space = SpinHilbertSpace([.5, 1, 1.5])
+        psi = np.arange(space.total_dim) + 1j * np.arange(space.total_dim)[::-1]
+        for i, j in permutations(range(space.n_sites), 2):
+            with self.subTest(pair=(i, j)):
+                identity = np.eye(space.dims[i] * space.dims[j])
+                assert_allclose(space.apply_two_site_operator(psi, identity, i, j), psi)
+
+    def test_application_and_embedding_match_product_reference(self):
+        space = SpinHilbertSpace([.5, 1, 1.5])
+        rng = np.random.default_rng(17)
+        psi = rng.normal(size=space.total_dim) + 1j * rng.normal(size=space.total_dim)
+        for i, j in permutations(range(space.n_sites), 2):
+            with self.subTest(pair=(i, j)):
+                left = rng.normal(size=(space.dims[i], space.dims[i]))
+                right = 1j * rng.normal(size=(space.dims[j], space.dims[j]))
+                local = np.kron(left, right)
+                expected = product_operator(space, {i: left, j: right})
+                assert_allclose(space.embed_two_site_operator(local, i, j), expected)
+                assert_allclose(space.apply_two_site_operator(psi, local, i, j), expected @ psi, atol=1e-13)
+
+    def test_invalid_sites_axes_and_shapes(self):
+        space = SpinHilbertSpace([.5, 1])
+        for site in (-1, 2):
+            with self.assertRaises(IndexError):
+                space.site_operator(site, "x")
+        with self.assertRaises(TypeError):
+            space.site_operator(.5, "x")
+        with self.assertRaises(ValueError):
+            space.site_operator(0, "q")
+        with self.assertRaises(ValueError):
+            space.apply_two_site_operator(np.ones(6), np.eye(4), 0, 1)
+        with self.assertRaises(ValueError):
+            space.embed_two_site_operator(np.eye(4), 0, 1)
+        with self.assertRaises(ValueError):
+            space.apply_two_site_operator(np.ones(5), np.eye(6), 0, 1)
+
+
+class HamiltonianTests(unittest.TestCase):
+    def test_mixed_spin_dmi_hamiltonian_matches_reference(self):
+        system = SpinSystem([.5, 1, 1.5], [
+            Bond(2, 0, .7, (.2, -.3, .1)),
+            Bond(1, 2, -.4, (-.5, .1, .8)),
+            Bond(0, 1, 1.2),
+        ])
+        expected = reference_hamiltonian(system)
+        assert_allclose(system.hamiltonian(), expected, atol=1e-14)
+        assert_allclose(system.hamiltonian(), system.hamiltonian().conj().T, atol=1e-14)
+        rng = np.random.default_rng(23)
+        psi = rng.normal(size=system.total_dim) + 1j * rng.normal(size=system.total_dim)
+        bond_sum = sum(system.bond_energy_expectation_in_state(psi, b) for b in system.bonds)
+        energy = (np.vdot(psi, expected @ psi) / np.vdot(psi, psi)).real
+        self.assertAlmostEqual(bond_sum, energy)
+
+    def test_reversing_bond_and_dmi_preserves_hamiltonian(self):
+        forward = SpinSystem([.5, 1], [Bond(0, 1, .7, (.2, -.3, .4))])
+        reverse = SpinSystem([.5, 1], [Bond(1, 0, .7, (-.2, .3, -.4))])
+        assert_allclose(forward.hamiltonian(), reverse.hamiltonian())
+
+    def test_known_dimer_spectra_and_frustration(self):
+        for coupling, spectrum, degeneracy in (
+            (1, [-.75, .25, .25, .25], 1),
+            (-1, [-.25, -.25, -.25, .75], 3),
+        ):
+            with self.subTest(coupling=coupling):
+                system = SpinSystem([.5, .5], [Bond(0, 1, coupling)])
+                assert_allclose(np.linalg.eigvalsh(system.hamiltonian()), spectrum)
+                self.assertEqual(system.ground_state_manifold().degeneracy, degeneracy)
+                for definition in ("projector", "energy"):
+                    self.assertAlmostEqual(system.frustration_by_definition(definition).global_metric, 0)
+
+    def test_equilateral_antiferromagnetic_triangle(self):
+        system = SpinSystem.from_ring([.5] * 3, [1.] * 3)
+        ground = system.ground_state_manifold()
+        self.assertAlmostEqual(ground.energy, -.75)
+        self.assertEqual(ground.degeneracy, 4)
+        for definition in ("projector", "energy"):
+            result = system.frustration_by_definition(definition)
+            assert_allclose(list(result.per_bond.values()), [.5] * 3, atol=1e-14)
+        self.assertAlmostEqual(system.energy_lower_bound_gap(), 1.5)
+
+    def test_single_bond_with_mixed_spin_spectator_is_unfrustrated(self):
+        system = SpinSystem([.5, 1, .5], [Bond(0, 2, 1.)])
+        for definition in ("projector", "energy"):
+            result = system.frustration_by_definition(definition)
+            self.assertAlmostEqual(result.ground_energy, -.75)
+            self.assertEqual(result.degeneracy, 3)
+            self.assertAlmostEqual(result.per_bond[(0, 2)], 0)
+            self.assertAlmostEqual(result.global_metric, 0)
+
+    def test_block_and_full_ground_manifolds_agree(self):
+        systems = [
+            SpinSystem.from_ring([.5] * 3, [1.] * 3),
+            SpinSystem([.5, 1, .5], [Bond(0, 2, -.8), Bond(2, 1, .4, (0, 0, .3))]),
+            SpinSystem([0, .5], []),
+        ]
+        for system in systems:
+            with self.subTest(spins=system.spins, bonds=system.bonds):
+                blocks = system.ground_state_manifold(use_ms_blocks=True)
+                full = system.ground_state_manifold(use_ms_blocks=False)
+                self.assertAlmostEqual(blocks.energy, full.energy)
+                self.assertEqual(blocks.degeneracy, full.degeneracy)
+                assert_allclose(blocks.vectors.T @ blocks.vectors.conj(), full.vectors.T @ full.vectors.conj(), atol=1e-13)
+
+    def test_transverse_dmi_requires_full_diagonalization(self):
+        system = SpinSystem([.5, 1], [Bond(0, 1, 1., (.3, .2, 0))])
+        self.assertFalse(system.commutes_with_total_sz())
+        self.assertAlmostEqual(system.ground_state_manifold().energy, np.linalg.eigvalsh(system.hamiltonian())[0])
+        with self.assertRaisesRegex(ValueError, "does not commute"):
+            system.ground_state_manifold(use_ms_blocks=True)
+        with self.assertRaisesRegex(ValueError, "does not commute"):
+            system.restrict_to_ms(system.hamiltonian(), .5)
+
+    def test_local_projector_cache_respects_tolerance(self):
+        system = SpinSystem([.5, .5], [Bond(0, 1, 1.)])
+        bond = system.bonds[0]
+        self.assertAlmostEqual(np.trace(system.local_bond_projector(bond, 1e-10)).real, 1)
+        self.assertAlmostEqual(np.trace(system.local_bond_projector(bond, 2.)).real, 4)
+        self.assertAlmostEqual(np.trace(system.local_bond_projector(bond, 1e-10)).real, 1)
+
+
+class InputAndScanTests(unittest.TestCase):
+    def test_invalid_bond_parameters(self):
+        for value in (np.nan, np.inf, -np.inf):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    Bond(0, 1, value)
+                with self.assertRaises(ValueError):
+                    Bond(0, 1, 1, (0, value, 0))
+        with self.assertRaises(TypeError):
+            Bond(.5, 1, 1)
+        with self.assertRaises(ValueError):
+            Bond(0, 1, 1, (0, 0))
+        d = [0, 0, .5]
+        bond = Bond(np.int64(0), 1, 1, d)
+        d[2] = 3
+        self.assertEqual(bond.D, (0., 0., .5))
+
+    def test_invalid_tolerances_fail_before_diagonalization(self):
+        system = SpinSystem([.5, .5], [Bond(0, 1, 1)])
+        for value in (0, -1, np.nan, np.inf):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    system.ground_state_manifold(eig_tol=value)
+                with self.assertRaises(ValueError):
+                    system.ground_state_manifold(ms_tol=value)
+                with self.assertRaises(ValueError):
+                    system.local_bond_projector(system.bonds[0], eig_tol=value)
+
+    def test_invalid_states_fail_clearly(self):
+        system = SpinSystem([.5, .5], [Bond(0, 1, 1)])
+        for psi in (np.zeros(4), np.full(4, np.nan), np.full(4, np.inf)):
+            for observable in (system.bond_energy_expectation_in_state, system.bond_projector_overlap_in_state):
+                with np.errstate(invalid="ignore"), self.assertRaises(ValueError):
+                    observable(psi, system.bonds[0])
+
+    def test_lower_bound_criterion_requires_finite_nonnegative_tolerance(self):
+        system = SpinSystem.from_ring([.5] * 3, [1] * 3)
+        for value in (-1, np.nan, np.inf):
+            with self.assertRaisesRegex(ValueError, "criterion_tol"):
+                system.is_frustrated_lower_bound(criterion_tol=value)
+        self.assertTrue(system.is_frustrated_lower_bound(criterion_tol=0))
+
+    def test_ring_and_chain_input_lengths(self):
+        with self.assertRaisesRegex(ValueError, "D must"):
+            SpinSystem.from_ring([.5] * 3, [1] * 3, D=[(0, 0, 0)])
+        with self.assertRaises(ValueError):
+            SpinSystem.from_ring([.5], [1])
+        isolated = SpinSystem.from_ring([1], [], periodic=False)
+        self.assertEqual(isolated.ground_state_manifold().degeneracy, 3)
+        self.assertEqual(isolated.frustration().global_metric, 0)
+
+    def test_scan_matches_independent_points_and_preserves_inputs(self):
+        system = SpinSystem([.5, 1, .5], [Bond(2, 0, .7), Bond(1, 2, 1.2)])
+        values = np.array([-.4, 0, .6])
+        for parameter in ("J", "Dx", "Dy", "Dz"):
+            with self.subTest(parameter=parameter):
+                scan = system.scan_bond_coupling((2, 0), scan_values=values, scan_param=parameter)
+                for k, value in enumerate(values):
+                    d = [0., 0., 0.]
+                    if parameter != "J":
+                        d[{"Dx": 0, "Dy": 1, "Dz": 2}[parameter]] = value
+                    point = SpinSystem(system.spins, [Bond(2, 0, value if parameter == "J" else .7, d), system.bonds[1]])
+                    expected = point.frustration(use_ms_blocks=False)
+                    self.assertAlmostEqual(scan.ground_energies[k], expected.ground_energy)
+                    self.assertAlmostEqual(scan.global_metric[k], expected.global_metric)
+                assert_allclose(scan.scan_values, values)
+                self.assertFalse(np.shares_memory(scan.scan_values, values))
+        self.assertEqual(system.bonds[0], Bond(2, 0, .7))
+
+    def test_invalid_scans_and_fractional_bond_references(self):
+        system = SpinSystem([.5, .5], [Bond(0, 1, 1)])
+        for values in ([], [[1, 2]], [np.nan], [np.inf]):
+            with self.assertRaises(ValueError):
+                system.scan_bond_coupling(0, values)
+        with self.assertRaises(TypeError):
+            system.with_bond_coupling((.1, 1), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -14,7 +14,7 @@ from spin_frustration_main import (
 
 two_site_system = SpinSystem(
     spins=[1/2, 1/2],
-    bonds=[Bond(0, 1, J=-1.0)],
+    bonds=[Bond(0, 1, J=100)],
 )
 
 triangle_half_spin = SpinSystem(
@@ -22,7 +22,7 @@ triangle_half_spin = SpinSystem(
     #spins=[1, 1, 1],
     bonds=[
         Bond(0, 1, J=500),
-        Bond(1, 2, J=500),
+        Bond(1, 2, J=600),
         Bond(2, 0, J=500),
     ],
 )
@@ -53,7 +53,7 @@ triangle_with_DM_half_spin = SpinSystem(
     spins=[1/2, 1/2, 1/2],
     bonds=[
         Bond(0, 1, J=500.0, D=(0.0, 0.0, 50)),
-        Bond(1, 2, J=500.0, D=(0.0, 0.0, 50)),
+        Bond(1, 2, J=600.0, D=(0.0, 0.0, 50)),
         Bond(2, 0, J=500.0, D=(0.0, 0.0, 50)),
     ],
 )
@@ -66,7 +66,7 @@ triangle_with_DM_half_spin = SpinSystem(
 # Useful execution shortcuts
 # ----------------------------
 
-def run_ground_state_diagnostics(system: SpinSystem = square_half_spin) -> None:
+def run_ground_state_diagnostics(system: SpinSystem = triangle_with_DM_half_spin) -> None:
     print_spectrum_summary(system, n_states=min(8, system.total_dim))
     print_ground_state_report(system)
 
@@ -79,9 +79,9 @@ def run_scan_point_example(
     inspect_scan_point(system, bond=varied_bond, J=Jprime)
 
 
-def run_frustration_scan_plot(system: SpinSystem = square_half_spin) -> None:
+def run_frustration_scan_plot(system: SpinSystem = triangle_with_DM_half_spin) -> None:
     # A wider sweep makes projector vs energy differences visible for this model.
-    j_values = np.linspace(200,800, 400)
+    j_values = np.linspace(400,600, 400)
     plot_coupling_scan(
         system=system,
         bond=(1, 2),
@@ -89,7 +89,7 @@ def run_frustration_scan_plot(system: SpinSystem = square_half_spin) -> None:
         frustration_definition="energy",
        # compare_with="energy",
         mode="global_metric",
-        title="Projector vs energy-based frustration",
+        #title="Projector vs energy-based frustration",
         x_mode="ratio",
         reference_bond=(0, 1),
         show_reference_bond_only=False,
@@ -160,8 +160,8 @@ def run_dm_ratio_scan_plot(system: SpinSystem = triangle_with_DM_half_spin) -> N
     )
 
 
-def run_kahn_population_plot(system: SpinSystem = square_half_spin) -> None:
-    j_values = np.linspace(200, 800, 400)
+def run_kahn_population_plot(system: SpinSystem = triangle_with_DM_half_spin) -> None:
+    j_values = np.linspace(400, 600, 400)
     plot_kahn_spin_population_scan(
         system=system,
         bond=(1, 2),
@@ -276,13 +276,13 @@ def run_lower_bound_definition_tests() -> None:
 if __name__ == "__main__":
 
     #run_ground_state_diagnostics()
-    # run_scan_point_example()
+   # run_scan_point_example()
     run_frustration_scan_plot()
     #run_dm_scan_plot()
     #run_dm_scan_plot_dx()
     #run_dm_ratio_scan_plot()
-    #run_kahn_population_plot()
+   # run_kahn_population_plot()
    #run_lower_bound_definition_tests()
-    #print(is_system_frustrated(square_half_spin, return_gap=True, return_energies=True)) 
+    #print(is_system_frustrated(triangle_half_spin, return_gap=True, return_energies=True)) 
     #pass
     print("testrun complete.")

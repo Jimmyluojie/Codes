@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from math import prod
+from operator import index as integer_index
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -13,11 +15,28 @@ ArrayLike = np.ndarray
 
 def _validate_spin(j: float) -> float:
     j = float(j)
-    if j < 0 or not np.isclose(2 * j, round(2 * j)):
+    if not np.isfinite(j) or j < 0 or not np.isclose(2 * j, round(2 * j), atol=1e-10, rtol=0.0):
         raise ValueError(
             f"Invalid spin {j!r}. Spins must be non-negative integers or half-integers."
         )
-    return j
+    return round(2 * j) / 2.0
+
+
+def _validate_tolerance(value: float, name: str) -> float:
+    value = float(value)
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive.")
+    return value
+
+
+def _validate_site_index(site: int, n_sites: Optional[int] = None) -> int:
+    try:
+        site = integer_index(site)
+    except TypeError as exc:
+        raise TypeError("Site indices must be integers.") from exc
+    if site < 0 or (n_sites is not None and site >= n_sites):
+        raise IndexError("Site index out of range.")
+    return site
 
 
 @lru_cache(maxsize=None)
@@ -29,7 +48,7 @@ def spin_matrices(j: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
     j = _validate_spin(j)
 
     d = int(round(2 * j + 1))
-    m = np.arange(j, -j - 1, -1, dtype=float)
+    m = j - np.arange(d, dtype=float)
 
     Jz = np.diag(m).astype(complex)
 
@@ -58,10 +77,18 @@ class Bond:
     D: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "i", _validate_site_index(self.i))
+        object.__setattr__(self, "j", _validate_site_index(self.j))
         if self.i == self.j:
             raise ValueError("A bond must connect two different sites.")
-        if len(self.D) != 3:
-            raise ValueError("D must be a 3-component vector.")
+        coupling = float(self.J)
+        dvec = np.asarray(self.D, dtype=float)
+        if dvec.shape != (3,) or not np.all(np.isfinite(dvec)):
+            raise ValueError("D must be a finite 3-component vector.")
+        if not np.isfinite(coupling):
+            raise ValueError("J must be finite.")
+        object.__setattr__(self, "J", coupling)
+        object.__setattr__(self, "D", tuple(float(x) for x in dvec))
 
 
 @dataclass
@@ -96,6 +123,11 @@ class CouplingScanResult:
     per_bond: Dict[Tuple[int, int], np.ndarray]
     definition: str
 
+    @property
+    def scan_values(self) -> np.ndarray:
+        """Values of the scanned parameter, including DMI components."""
+        return self.j_values
+
 
 class SpinHilbertSpace:
     """
@@ -108,19 +140,23 @@ class SpinHilbertSpace:
         self.spins = tuple(_validate_spin(s) for s in spins)
         self.n_sites = len(self.spins)
         self.dims = tuple(int(round(2 * s + 1)) for s in self.spins)
-        self.total_dim = int(np.prod(self.dims, dtype=int))
+        self.total_dim = prod(self.dims)
         self._identities = tuple(np.eye(d, dtype=complex) for d in self.dims)
         self._site_ops_cache: Dict[Tuple[int, str], np.ndarray] = {}         #cache for site operators S_axis(site)
         self._pair_permutation_cache: Dict[Tuple[int, int], Tuple[Tuple[int, ...], Tuple[int, ...], int]] = {}
         self._total_sz_diag: Optional[np.ndarray] = None
 
     def local_spin_matrices(self, site: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        site = _validate_site_index(site, self.n_sites)
         return spin_matrices(self.spins[site])
 
     def site_operator(self, site: int, axis: str) -> np.ndarray:
         """
         Return the full-space operator S_axis(site).
         """
+        site = _validate_site_index(site, self.n_sites)
+        if not isinstance(axis, str) or axis.lower() not in {"x", "y", "z"}:
+            raise ValueError("axis must be 'x', 'y', or 'z'.")
         key = (site, axis.lower())
         if key in self._site_ops_cache:
             return self._site_ops_cache[key]
@@ -164,6 +200,8 @@ class SpinHilbertSpace:
         return out
 
     def _pair_layout(self, i: int, j: int) -> Tuple[Tuple[int, ...], Tuple[int, ...], int]:
+        i = _validate_site_index(i, self.n_sites)
+        j = _validate_site_index(j, self.n_sites)
         key = (i, j)
         if key in self._pair_permutation_cache:
             return self._pair_permutation_cache[key]
@@ -197,10 +235,14 @@ class SpinHilbertSpace:
             )
 
         perm, inv, local_dim = self._pair_layout(i, j)
+        op_ij = np.asarray(op_ij, dtype=complex)
+        if op_ij.shape != (local_dim, local_dim):
+            raise ValueError(f"Two-site operator must have shape {(local_dim, local_dim)}.")
         psi_tensor = psi.reshape(self.dims)
         psi_perm = np.transpose(psi_tensor, perm).reshape(local_dim, -1)
         out_perm = op_ij @ psi_perm
-        out = np.transpose(out_perm.reshape(self.dims), inv).reshape(-1)
+        perm_dims = tuple(self.dims[k] for k in perm)
+        out = np.transpose(out_perm.reshape(perm_dims), inv).reshape(-1)
         return out
 
     def embed_two_site_operator(
@@ -211,14 +253,17 @@ class SpinHilbertSpace:
     ) -> np.ndarray:
         """
         Explicitly embed a two-site operator into the full Hilbert space.
-        Useful for debugging, but avoided in the main frustration workflow.
+        Tensor-axis permutation avoids constructing or multiplying full-space
+        single-site operators. Frustration overlaps use direct application.
         """
-        M = np.zeros((self.total_dim, self.total_dim), dtype=complex)
-        for col in range(self.total_dim):
-            e = np.zeros(self.total_dim, dtype=complex)
-            e[col] = 1.0
-            M[:, col] = self.apply_two_site_operator(e, op_ij, i, j)
-        return M
+        perm, inv, local_dim = self._pair_layout(i, j)
+        op_ij = np.asarray(op_ij, dtype=complex)
+        if op_ij.shape != (local_dim, local_dim):
+            raise ValueError(f"Two-site operator must have shape {(local_dim, local_dim)}.")
+        perm_dims = tuple(self.dims[k] for k in perm)
+        matrix = np.kron(op_ij, np.eye(self.total_dim // local_dim))
+        axes = inv + tuple(k + self.n_sites for k in inv)
+        return matrix.reshape(perm_dims + perm_dims).transpose(axes).reshape(self.total_dim, self.total_dim)
 
     def basis_label(self, index: int) -> str:
         """
@@ -252,7 +297,7 @@ class SpinSystem:
         self._validate_bonds()
 
         self._hamiltonian_cache: Optional[np.ndarray] = None
-        self._local_projector_cache: Dict[Tuple[int, int, float, Tuple[float, float, float]], np.ndarray] = {}
+        self._local_projector_cache: Dict[Tuple[int, int, float, Tuple[float, float, float], float], np.ndarray] = {}
         self._local_bond_h_cache: Dict[Tuple[int, int, float, Tuple[float, float, float]], np.ndarray] = {}
 
     @property
@@ -327,43 +372,24 @@ class SpinSystem:
         if self._hamiltonian_cache is not None:
             return self._hamiltonian_cache
 
-        sx_list = [self.space.site_operator(i, "x") for i in range(self.n_sites)]
-        sy_list = [self.space.site_operator(i, "y") for i in range(self.n_sites)]
-        sz_list = [self.space.site_operator(i, "z") for i in range(self.n_sites)]
-
         H = np.zeros((self.total_dim, self.total_dim), dtype=complex)
         for b in self.bonds:
-            i, j = b.i, b.j
-            H += b.J * (
-                sx_list[i] @ sx_list[j]
-                + sy_list[i] @ sy_list[j]
-                + sz_list[i] @ sz_list[j]
-            )
-            Dx, Dy, Dz = b.D
-            if Dx or Dy or Dz:
-                H += (
-                    Dx * (sy_list[i] @ sz_list[j] - sz_list[i] @ sy_list[j])
-                    + Dy * (sz_list[i] @ sx_list[j] - sx_list[i] @ sz_list[j])
-                    + Dz * (sx_list[i] @ sy_list[j] - sy_list[i] @ sx_list[j])
-                )
+            H += self.space.embed_two_site_operator(self.local_bond_hamiltonian(b), b.i, b.j)
 
         self._hamiltonian_cache = H
         return H
 
-    def restrict_to_ms(self, H: np.ndarray, ms_target: float, tol: float = 1e-12) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Restricts the Hamiltonian matrix H to the subspace where the total spin
-        projection matches ms_target within a tolerance tol, returning the
-        reduced matrix and the corresponding indices.
-
-        This operation is only valid if H commutes with S^z_tot. If not, fixed-Ms
-        sectors are not invariant and truncating to one sector is not physical.
-        """
-        Sz_tot = self.space.total_sz_operator()
-        comm = H @ Sz_tot - Sz_tot @ H
+    def _validate_ms_conservation(self, H: np.ndarray, tol: float) -> None:
+        """Check [H, Sz_tot] using its diagonal, in quadratic time."""
+        if H.shape != (self.total_dim, self.total_dim):
+            raise ValueError(f"H must have shape {(self.total_dim, self.total_dim)}.")
+        if not np.all(np.isfinite(H)):
+            raise ValueError("H must contain only finite values.")
+        ms_diag = self.space.total_sz_diagonal()
+        comm = H * (ms_diag[None, :] - ms_diag[:, None])
         comm_norm = np.linalg.norm(comm, ord="fro")
         scale = max(
-            np.linalg.norm(H, ord="fro") * np.linalg.norm(Sz_tot, ord="fro"),
+            np.linalg.norm(H, ord="fro") * np.linalg.norm(ms_diag),
             1.0,
         )
         if comm_norm > tol * scale:
@@ -373,6 +399,18 @@ class SpinSystem:
                 "(use_ms_blocks=False) or remove non-conserving terms."
             )
 
+    def restrict_to_ms(self, H: np.ndarray, ms_target: float, tol: float = 1e-12) -> Tuple[np.ndarray, np.ndarray]:
+        """Return a conserved Ms block and its product-basis indices.
+
+        Non-conserving Hamiltonians are rejected. An unavailable Ms returns an
+        empty block, allowing callers to decide how to handle absent sectors.
+        """
+        tol = _validate_tolerance(tol, "tol")
+        ms_target = float(ms_target)
+        if not np.isfinite(ms_target):
+            raise ValueError("ms_target must be finite.")
+        H = np.asarray(H)
+        self._validate_ms_conservation(H, tol)
         ms_diag = self.space.total_sz_diagonal()
         idx = np.where(np.abs(ms_diag - ms_target) < tol)[0]
         return H[np.ix_(idx, idx)], idx
@@ -399,11 +437,14 @@ class SpinSystem:
         If use_ms_blocks is None, the code automatically uses M_s blocks only when
         the Hamiltonian conserves S^z_tot.
         """
+        eig_tol = _validate_tolerance(eig_tol, "eig_tol")
+        ms_tol = _validate_tolerance(ms_tol, "ms_tol")
         H = self.hamiltonian()
         if use_ms_blocks is None:
             use_ms_blocks = self.commutes_with_total_sz()
 
         if use_ms_blocks:
+            self._validate_ms_conservation(H, 10 * ms_tol)
             ms_diag = self.space.total_sz_diagonal()
             # Total M_s is always an integer or half-integer for physical spins.
             unique_ms = np.unique(np.rint(2.0 * ms_diag).astype(int)) / 2.0
@@ -412,11 +453,16 @@ class SpinSystem:
             all_vecs: List[np.ndarray] = []
 
             for ms in unique_ms:
-                Hblk, idx = self.restrict_to_ms(H, ms, tol=10 * ms_tol)
+                idx = np.flatnonzero(ms_diag == ms)
+                Hblk = H[np.ix_(idx, idx)]
                 if Hblk.size == 0:
                     continue
                 evals_blk, evecs_blk = np.linalg.eigh(Hblk)
-                for e, v in zip(evals_blk, evecs_blk.T):
+                # Only a sector's lowest manifold can contribute to the global
+                # ground manifold; avoid embedding every excited eigenvector.
+                local_gs = np.flatnonzero(evals_blk - evals_blk[0] < eig_tol)
+                for k in local_gs:
+                    e, v = evals_blk[k], evecs_blk[:, k]
                     all_evals.append(float(np.real_if_close(e)))
                     all_vecs.append(self._embed_sector_vector(v, idx, self.total_dim))
 
@@ -445,6 +491,7 @@ class SpinSystem:
         diagonalizing it and selecting eigenvectors within eig_tol of the lowest
         eigenvalue.
         """
+        eig_tol = _validate_tolerance(eig_tol, "eig_tol")
         evals, evecs = np.linalg.eigh(Hloc)
         E0 = float(np.real_if_close(evals[0]))
         idx = np.where(np.abs(evals - E0) < eig_tol)[0]
@@ -461,7 +508,8 @@ class SpinSystem:
         the local bond Hamiltonian and stores it for future use. The eig_tol
         parameter sets the eigenvalue tolerance.
         """
-        key = (bond.i, bond.j, float(bond.J), tuple(map(float, bond.D)))
+        eig_tol = _validate_tolerance(eig_tol, "eig_tol")
+        key = (bond.i, bond.j, float(bond.J), tuple(map(float, bond.D)), eig_tol)
         if key in self._local_projector_cache:
             return self._local_projector_cache[key]
 
@@ -481,8 +529,8 @@ class SpinSystem:
         """
         psi = np.asarray(psi, dtype=complex).reshape(-1)
         norm = np.vdot(psi, psi).real
-        if norm <= 0:
-            raise ValueError("State vector has zero norm.")
+        if not np.isfinite(norm) or norm <= 0:
+            raise ValueError("State vector must have finite, non-zero norm.")
 
         Pij = self.local_bond_projector(bond, eig_tol=eig_tol)
         Ppsi = self.space.apply_two_site_operator(psi, Pij, bond.i, bond.j)
@@ -498,8 +546,8 @@ class SpinSystem:
         """
         psi = np.asarray(psi, dtype=complex).reshape(-1)
         norm = np.vdot(psi, psi).real
-        if norm <= 0:
-            raise ValueError("State vector has zero norm.")
+        if not np.isfinite(norm) or norm <= 0:
+            raise ValueError("State vector must have finite, non-zero norm.")
 
         hij = self.local_bond_hamiltonian(bond)
         hpsi = self.space.apply_two_site_operator(psi, hij, bond.i, bond.j)
@@ -614,6 +662,9 @@ class SpinSystem:
 
         Returns True when the lower-bound gap is greater than criterion_tol.
         """
+        criterion_tol = float(criterion_tol)
+        if not np.isfinite(criterion_tol) or criterion_tol < 0:
+            raise ValueError("criterion_tol must be finite and non-negative.")
         gap = self.energy_lower_bound_gap(
             use_ms_blocks=use_ms_blocks,
             eig_tol=eig_tol,
@@ -693,7 +744,7 @@ class SpinSystem:
         object, returning a tuple of the bond index and the corresponding Bond
         instance. Raises an error if the reference is invalid or ambiguous.
         """
-        if isinstance(bond, int):
+        if isinstance(bond, (int, np.integer)):
             if not (0 <= bond < len(self.bonds)):
                 raise IndexError(f"Bond index {bond} out of range.")
             return bond, self.bonds[bond]
@@ -705,7 +756,7 @@ class SpinSystem:
             raise ValueError("The provided Bond object is not present in this SpinSystem.")
 
         if isinstance(bond, tuple) and len(bond) == 2:
-            key = tuple(int(x) for x in bond)
+            key = tuple(_validate_site_index(x, self.n_sites) for x in bond)
             matches = [idx for idx, existing in enumerate(self.bonds) if (existing.i, existing.j) == key]
             if not matches:
                 raise ValueError(f"No bond with ordered pair {key} exists in this SpinSystem.")
@@ -768,9 +819,11 @@ class SpinSystem:
         if scan_param not in {"J", "Dx", "Dy", "Dz"}:
             raise ValueError("scan_param must be one of: 'J', 'Dx', 'Dy', 'Dz'.")
 
-        j_values = np.asarray(values_in, dtype=float)
+        j_values = np.array(values_in, dtype=float, copy=True)
         if j_values.ndim != 1 or j_values.size == 0:
             raise ValueError("scan values must be a non-empty 1D sequence.")
+        if not np.all(np.isfinite(j_values)):
+            raise ValueError("scan values must be finite.")
 
         energies = np.empty(j_values.size, dtype=float)
         degeneracies = np.empty(j_values.size, dtype=int)
@@ -925,6 +978,10 @@ class SpinSystem:
         convention.
         """
         n = len(spins)
+        if n == 0:
+            raise ValueError("At least one spin is required.")
+        if periodic and n < 2:
+            raise ValueError("A periodic ring requires at least two sites.")
         if len(J) != n and periodic:
             raise ValueError("For a periodic ring, J must have length N.")
         if not periodic and len(J) != n - 1:
@@ -935,6 +992,8 @@ class SpinSystem:
                 D = [(0.0, 0.0, 0.0)] * n
             else:
                 D = [(0.0, 0.0, 0.0)] * (n - 1)
+        if len(D) != (n if periodic else n - 1):
+            raise ValueError("D must contain one 3-component vector per bond.")
 
         bonds = []
         last = n if periodic else n - 1
