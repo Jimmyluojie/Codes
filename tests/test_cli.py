@@ -1,6 +1,7 @@
 """Exercise command-line output and invalid model configurations."""
 
 import contextlib
+import csv
 import io
 import json
 import unittest
@@ -9,11 +10,14 @@ from spin_cli import main
 
 
 class CommandLineTests(unittest.TestCase):
-    def run_json(self, arguments):
+    def run_output(self, arguments):
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
-            self.assertEqual(main([*arguments, "--json"]), 0)
-        return json.loads(stdout.getvalue())
+            self.assertEqual(main(arguments), 0)
+        return stdout.getvalue()
+
+    def run_json(self, arguments):
+        return json.loads(self.run_output([*arguments, "--json"]))
 
     def test_default_triangle_json(self):
         result = self.run_json([])
@@ -44,12 +48,68 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(result["ground_degeneracy"], 3)
         self.assertEqual(result["ground_energy"], 0)
 
+    def test_run_accepts_fractional_spins_and_ordered_dmi(self):
+        result = self.run_json([
+            "run", "--spins", "1/2", "1", "1/2", "--open-chain",
+            "--couplings", "-1e-2", "2e-2", "--dmi", "0", "0", "-3e-4",
+            "--dmi", "0.2", "0", "0",
+        ])
+        self.assertEqual(result["spins"], [.5, 1, .5])
+        self.assertEqual(result["bonds"], [
+            {"i": 0, "j": 1, "J": -.01, "D": [0, 0, -.0003]},
+            {"i": 1, "j": 2, "J": .02, "D": [.2, 0, 0]},
+        ])
+
+    def test_run_applies_eigenvalue_tolerance(self):
+        arguments = ["run", "--spins", "1/2", "1/2", "--open-chain", "--couplings", "1e-12"]
+        self.assertEqual(self.run_json(arguments)["ground_degeneracy"], 4)
+        self.assertEqual(self.run_json([*arguments, "--eig-tol", "1e-14"])["ground_degeneracy"], 1)
+
+    def test_scan_csv_reports_the_triangle_crossing(self):
+        output = self.run_output(["scan", "--start", "0", "--stop", "2", "--points", "3", "--csv"])
+        rows = list(csv.DictReader(io.StringIO(output)))
+        self.assertEqual([float(row["J"]) for row in rows], [0, 1, 2])
+        triangle = rows[1]
+        self.assertAlmostEqual(float(triangle["ground_energy"]), -.75)
+        self.assertEqual(int(triangle["ground_degeneracy"]), 4)
+        for column in ("frustration_0_1", "frustration_1_2", "frustration_2_0"):
+            self.assertAlmostEqual(float(triangle[column]), .5)
+
+    def test_scan_json_preserves_bond_orientation_and_model(self):
+        result = self.run_json([
+            "scan", "--bond", "2", "0", "--param", "Dz", "--start", "-1e-3",
+            "--stop", "0.2", "--points", "2", "--eig-tol", "1e-9", "--dmi", "0", "0", "0.1",
+        ])
+        self.assertEqual(result["scanned_bond"], [2, 0])
+        self.assertEqual(result["scan_parameter"], "Dz")
+        self.assertEqual(result["eig_tol"], 1e-9)
+        self.assertEqual([bond["D"] for bond in result["bonds"]], [[0, 0, .1]] * 3)
+        self.assertEqual([point["Dz"] for point in result["points"]], [-.001, .2])
+        expected = self.run_json([
+            "run", "--dmi", "0", "0", "0.1", "--dmi", "0", "0", "0.1", "--dmi", "0", "0", "0.2",
+            "--definition", "energy", "--eig-tol", "1e-9",
+        ])
+        self.assertAlmostEqual(result["points"][-1]["ground_energy"], expected["ground_energy"])
+        self.assertAlmostEqual(
+            result["points"][-1]["global_metric"], expected["frustration"]["energy"]["global_metric"],
+        )
+
+    def test_cat_prints_an_ascii_portrait(self):
+        portrait = self.run_output(["cat"])
+        self.assertTrue(portrait.isascii())
+        self.assertIn("Spin Playground", portrait)
+        self.assertIn("( @ ) ( @ )", portrait)
+
     def test_invalid_configuration_uses_parser_errors(self):
         for arguments in (
             ["--spins", ".500001", ".5"],
             ["--couplings", "nan"],
             ["--couplings", "1", "2"],
             ["--spins", "1", "--open-chain", "--couplings", "1"],
+            ["run", "--dmi", "0", "0", "0", "--dmi", "0", "0", ".1"],
+            ["run", "--spins", "1/0"],
+            ["scan", "--bond", "1", "0", "--start", "0", "--stop", "1"],
+            ["scan", "--start", "0", "--stop", "1", "--points", "1"],
         ):
             with self.subTest(arguments=arguments):
                 stderr = io.StringIO()

@@ -1,6 +1,5 @@
 import numpy as np
 
-from spin_frustration_updated import Bond, SpinSystem
 from spin_frustration_main import (
     inspect_scan_point,
     plot_coupling_scan,
@@ -8,7 +7,7 @@ from spin_frustration_main import (
     print_ground_state_report,
     print_spectrum_summary,
 )
-
+from spin_frustration_updated import Bond, SpinSystem
 
 ##______________________________________________________________________________###
 

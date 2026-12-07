@@ -1,4 +1,4 @@
-# Spin Frustration
+# Spin Playground
 
 Exact diagonalization of small quantum-spin systems with Heisenberg exchange
 and Dzyaloshinskii–Moriya interaction (DMI). The core supports arbitrary bond
@@ -13,31 +13,58 @@ Run the commands from this directory with Python 3.11 or newer:
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python spin_cli.py
+python -m spin_playground
 ```
 
 The default calculation is an antiferromagnetic triangle of three spin-1/2
 sites with `J=1`. It reports ground-state energy `-0.75`, degeneracy `4`, and
-projector and energy frustration `0.5` on each bond. No plot window opens.
+projector and energy frustration `0.5` on each bond. Spin, the CLI's ASCII
+cat, appears above the result and in `python -m spin_playground cat`.
+
+### Run a calculation
 
 ```bash
 # Mixed-spin open chain, with one coupling per bond
-python spin_cli.py --spins 0.5 1 0.5 --open-chain --couplings 1 0.8
+python -m spin_playground run --spins 1/2 1 1/2 --open-chain --couplings 1 0.8
 
-# A single coupling value applies to every bond
-python spin_cli.py --spins 0.5 0.5 0.5 --couplings -1 --definition projector
+# Apply the same DMI vector to every oriented bond and export the result
+python -m spin_playground run --dmi 0 0 0.2 --json > triangle.json
 
-# Machine-readable results; diagnostics go to stderr
-python spin_cli.py --definition both --json > triangle.json
-python spin_cli.py --help
+python -m spin_playground --help
+python -m spin_playground run --help
 ```
 
-For a ring, couplings follow bonds `(0, 1), (1, 2), ..., (N-1, 0)`.
-An open chain omits the closing bond and takes `N-1` couplings. The default
-coupling is `1` on every bond. The CLI covers exchange-only rings and chains;
-use the Python API for arbitrary graphs and DMI.
+`--spins` accepts decimals and fractions. For a ring, exchange values and DMI
+vectors follow the ordered bonds `(0, 1), (1, 2), ..., (N-1, 0)`. An open chain
+omits the closing bond. A single exchange value or `--dmi DX DY DZ` vector
+applies to every bond. Supply one exchange value per bond or repeat `--dmi`
+once per bond to set them individually. Exchange defaults to `1` and DMI to
+`(0, 0, 0)`. Use `--eig-tol` to set the absolute eigenvalue tolerance and
+`--definition` to choose `projector`, `energy`, or both. The Python API also
+supports arbitrary graphs.
+
 For two sites, the ring convention includes both `(0, 1)` and `(1, 0)`;
 use `--open-chain` for a dimer with a single bond.
+
+### Scan a bond coupling
+
+```bash
+# Sweep exchange on the first bond and export one CSV row per sample
+python -m spin_playground scan --bond 0 1 --param J --start -1 --stop 2 --points 31 --csv > exchange.csv
+
+# Sweep Dz on the closing bond and save the model settings with the results
+python -m spin_playground scan --bond 2 0 --param Dz --start 0 --stop 0.5 --json > dmi-scan.json
+
+python -m spin_playground scan --help
+```
+
+`scan` varies `J`, `Dx`, `Dy`, or `Dz` on one ordered bond, including both
+endpoints. It accepts the same model options as `run` and reports energy
+frustration by default. CSV and JSON include ground-state energy, degeneracy,
+aggregate frustration, and one `frustration_I_J` value per ordered bond at
+each point. JSON also includes the baseline model and the eigenvalue tolerance.
+Both export formats write only data to stdout. The original `python spin_cli.py`
+invocation and its `--json` output are still available.
 
 ## Model and conventions
 
@@ -165,7 +192,8 @@ operations without forming full-space projector matrices.
 - `spin_frustration_updated.py`: spin operators, model, diagonalization,
   frustration metrics, and coupling scans.
 - `spin_frustration_main.py`: plotting, state analysis, and population helpers.
-- `spin_cli.py`: headless command-line entry point with text and JSON output.
+- `spin_playground.py`: Spin Playground module entry point.
+- `spin_cli.py`: command parsing, terminal reports, and data exports.
 - `spin_test_useful_runs.py`: interactive research examples and plotting runs.
 - `tests/`: automated regression tests.
 
