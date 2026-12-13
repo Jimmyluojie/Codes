@@ -178,12 +178,15 @@ contains the final choice. Pass an explicit `ms_target` to keep the sector fixed
 ## Numerical scope
 
 The Hilbert-space dimension is `d = product(2*s_i + 1)`. Hamiltonians and
-eigensolvers are dense: a single complex128 `d x d` matrix needs approximately
-`16*d*d` bytes, and diagonalization needs additional working memory. Keep
-calculations to small systems; scans repeat the calculation at every point.
+eigensolvers are dense. With DMI the matrix is complex128 and needs about
+`16*d*d` bytes; pure Heisenberg exchange is stored as a real symmetric
+float64 matrix (`8*d*d` bytes). Diagonalization needs additional working
+memory. Keep calculations to small systems. Coupling scans reuse the bond
+terms that do not change.
 
 When total `S_z` is conserved, the solver automatically uses magnetization
-blocks. Transverse DMI can break this symmetry, so the default automatically
+blocks and only computes eigenvectors in sectors that can contain the ground
+manifold. Transverse DMI can break this symmetry, so the default automatically
 falls back to the full space. Bond projectors are applied through tensor
 operations without forming full-space projector matrices.
 

@@ -144,7 +144,9 @@ class SpinHilbertSpace:
         self._identities = tuple(np.eye(d, dtype=complex) for d in self.dims)
         self._site_ops_cache: Dict[Tuple[int, str], np.ndarray] = {}         #cache for site operators S_axis(site)
         self._pair_permutation_cache: Dict[Tuple[int, int], Tuple[Tuple[int, ...], Tuple[int, ...], int]] = {}
+        self._scatter_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
         self._total_sz_diag: Optional[np.ndarray] = None
+        self._site_sz_diag: Optional[Tuple[np.ndarray, ...]] = None
 
     def local_spin_matrices(self, site: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         site = _validate_site_index(site, self.n_sites)
@@ -198,6 +200,70 @@ class SpinHilbertSpace:
 
         self._total_sz_diag = out
         return out
+
+    def site_sz_diagonals(self) -> Tuple[np.ndarray, ...]:
+        """
+        Diagonal of each local S^z in the product basis, without building the operator.
+        """
+        if self._site_sz_diag is not None:
+            return self._site_sz_diag
+
+        diags = []
+        for site, spin in enumerate(self.spins):
+            projection = spin - np.arange(self.dims[site], dtype=float)
+            shape = [1] * self.n_sites
+            shape[site] = self.dims[site]
+            diags.append(np.broadcast_to(projection.reshape(shape), self.dims).reshape(-1).copy())
+        self._site_sz_diag = tuple(diags)
+        return self._site_sz_diag
+
+    def _scatter_plan(self, i: int, j: int) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Row and column indices that place a two-site matrix into the product basis.
+
+        ``columns`` has shape (spectator_count, local_dim). Row ``a`` of the local
+        matrix is written at ``base + local_offsets[a]``.
+        """
+        i = _validate_site_index(i, self.n_sites)
+        j = _validate_site_index(j, self.n_sites)
+        key = (i, j)
+        cached = self._scatter_cache.get(key)
+        if cached is not None:
+            return cached
+        if i == j:
+            raise ValueError("Two-site operator requires i != j.")
+
+        dims = self.dims
+        stride = [1] * self.n_sites
+        for site in range(self.n_sites - 2, -1, -1):
+            stride[site] = stride[site + 1] * dims[site + 1]
+
+        others = [site for site in range(self.n_sites) if site != i and site != j]
+        if others:
+            grids = np.meshgrid(*[np.arange(dims[site]) for site in others], indexing="ij")
+            base = np.zeros(grids[0].size, dtype=np.int64)
+            for grid, site in zip(grids, others):
+                base += grid.reshape(-1).astype(np.int64) * np.int64(stride[site])
+        else:
+            base = np.zeros(1, dtype=np.int64)
+
+        left, right = np.meshgrid(np.arange(dims[i]), np.arange(dims[j]), indexing="ij")
+        local_offsets = (left * stride[i] + right * stride[j]).reshape(-1).astype(np.int64)
+        columns = base[:, None] + local_offsets[None, :]
+        rows = tuple(base + offset for offset in local_offsets)
+        plan = (rows, columns)
+        self._scatter_cache[key] = plan
+        return plan
+
+    def accumulate_two_site_operator(self, hamiltonian: np.ndarray, op_ij: np.ndarray, i: int, j: int) -> None:
+        """Add a two-site operator into a dense Hamiltonian in the product basis."""
+        rows, columns = self._scatter_plan(i, j)
+        local_dim = self.dims[i] * self.dims[j]
+        op = np.asarray(op_ij, dtype=hamiltonian.dtype).reshape(local_dim, local_dim)
+        if op.shape != (local_dim, local_dim):
+            raise ValueError(f"Two-site operator must have shape {(local_dim, local_dim)}.")
+        for row_index, row_targets in enumerate(rows):
+            hamiltonian[row_targets[:, None], columns] += op[row_index]
 
     def _pair_layout(self, i: int, j: int) -> Tuple[Tuple[int, ...], Tuple[int, ...], int]:
         i = _validate_site_index(i, self.n_sites)
@@ -253,17 +319,18 @@ class SpinHilbertSpace:
     ) -> np.ndarray:
         """
         Explicitly embed a two-site operator into the full Hilbert space.
-        Tensor-axis permutation avoids constructing or multiplying full-space
-        single-site operators. Frustration overlaps use direct application.
+        Index scatter writes only the product-basis entries the operator
+        touches. Frustration overlaps use direct application instead.
         """
-        perm, inv, local_dim = self._pair_layout(i, j)
-        op_ij = np.asarray(op_ij, dtype=complex)
+        _, _, local_dim = self._pair_layout(i, j)
+        op_ij = np.asarray(op_ij)
         if op_ij.shape != (local_dim, local_dim):
             raise ValueError(f"Two-site operator must have shape {(local_dim, local_dim)}.")
-        perm_dims = tuple(self.dims[k] for k in perm)
-        matrix = np.kron(op_ij, np.eye(self.total_dim // local_dim))
-        axes = inv + tuple(k + self.n_sites for k in inv)
-        return matrix.reshape(perm_dims + perm_dims).transpose(axes).reshape(self.total_dim, self.total_dim)
+        if not np.issubdtype(op_ij.dtype, np.number):
+            raise ValueError("Two-site operator must be numeric.")
+        matrix = np.zeros((self.total_dim, self.total_dim), dtype=np.complex128)
+        self.accumulate_two_site_operator(matrix, op_ij, i, j)
+        return matrix
 
     def basis_label(self, index: int) -> str:
         """
@@ -297,6 +364,9 @@ class SpinSystem:
         self._validate_bonds()
 
         self._hamiltonian_cache: Optional[np.ndarray] = None
+        self._gs_cache: Dict[Tuple[bool, float, float], GroundStateManifold] = {}
+        self._pair_gen_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._sz_groups_cache: Optional[Tuple[Tuple[float, np.ndarray], ...]] = None
         self._local_projector_cache: Dict[Tuple[int, int, float, Tuple[float, float, float], float], np.ndarray] = {}
         self._local_bond_h_cache: Dict[Tuple[int, int, float, Tuple[float, float, float]], np.ndarray] = {}
 
@@ -336,6 +406,29 @@ class SpinSystem:
                 return False
         return True
 
+    def _pair_generators(self, i: int, j: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Local operators (S_i·S_j, D_x, D_y, D_z) on H_i ⊗ H_j.
+
+        The three Dzyaloshinskii–Moriya generators are the Cartesian pieces of
+        S_i × S_j, so a bond Hamiltonian is the linear combination
+        J * dot + Dx * gx + Dy * gy + Dz * gz.
+        """
+        key = (int(i), int(j))
+        cached = self._pair_gen_cache.get(key)
+        if cached is not None:
+            return cached
+
+        _, sxi, syi, szi = self.space.local_spin_matrices(i)
+        _, sxj, syj, szj = self.space.local_spin_matrices(j)
+        dot = np.kron(sxi, sxj) + np.kron(syi, syj) + np.kron(szi, szj)
+        gx = np.kron(syi, szj) - np.kron(szi, syj)
+        gy = np.kron(szi, sxj) - np.kron(sxi, szj)
+        gz = np.kron(sxi, syj) - np.kron(syi, sxj)
+        cached = (dot, gx, gy, gz)
+        self._pair_gen_cache[key] = cached
+        return cached
+
     def local_bond_hamiltonian(self, bond: Bond) -> np.ndarray:
         """
         Two-site Hamiltonian h_ij acting only on H_i ⊗ H_j:
@@ -345,25 +438,22 @@ class SpinSystem:
         if key in self._local_bond_h_cache:
             return self._local_bond_h_cache[key]
 
-        _, sxi, syi, szi = self.space.local_spin_matrices(bond.i)
-        _, sxj, syj, szj = self.space.local_spin_matrices(bond.j)
-
-        Hloc = bond.J * (
-            np.kron(sxi, sxj) +
-            np.kron(syi, syj) +
-            np.kron(szi, szj)
-        )
-
+        dot, gx, gy, gz = self._pair_generators(bond.i, bond.j)
+        Hloc = bond.J * dot
         Dx, Dy, Dz = bond.D
         if Dx or Dy or Dz:
-            Hloc += (
-                Dx * (np.kron(syi, szj) - np.kron(szi, syj))
-                + Dy * (np.kron(szi, sxj) - np.kron(sxi, szj))
-                + Dz * (np.kron(sxi, syj) - np.kron(syi, sxj))
-            )
+            Hloc += Dx * gx + Dy * gy + Dz * gz
 
         self._local_bond_h_cache[key] = Hloc
         return Hloc
+
+    def _hamiltonian_dtype(self, bonds: Optional[Sequence[Bond]] = None) -> np.dtype:
+        """Pure Heisenberg exchange is real symmetric; any DMI term is complex."""
+        bonds = self.bonds if bonds is None else bonds
+        for bond in bonds:
+            if bond.D[0] or bond.D[1] or bond.D[2]:
+                return np.dtype(np.complex128)
+        return np.dtype(np.float64)
 
     def hamiltonian(self) -> np.ndarray:
         """
@@ -372,9 +462,13 @@ class SpinSystem:
         if self._hamiltonian_cache is not None:
             return self._hamiltonian_cache
 
-        H = np.zeros((self.total_dim, self.total_dim), dtype=complex)
-        for b in self.bonds:
-            H += self.space.embed_two_site_operator(self.local_bond_hamiltonian(b), b.i, b.j)
+        dtype = self._hamiltonian_dtype()
+        H = np.zeros((self.total_dim, self.total_dim), dtype=dtype)
+        for bond in self.bonds:
+            local = self.local_bond_hamiltonian(bond)
+            if dtype == np.float64 and np.iscomplexobj(local):
+                local = np.real(local)
+            self.space.accumulate_two_site_operator(H, local, bond.i, bond.j)
 
         self._hamiltonian_cache = H
         return H
@@ -386,18 +480,41 @@ class SpinSystem:
         if not np.all(np.isfinite(H)):
             raise ValueError("H must contain only finite values.")
         ms_diag = self.space.total_sz_diagonal()
-        comm = H * (ms_diag[None, :] - ms_diag[:, None])
-        comm_norm = np.linalg.norm(comm, ord="fro")
+        dimension = self.total_dim
+        # Small matrices keep the original product. Large ones stream the same
+        # Frobenius norm in row chunks so the check does not allocate another copy of H.
+        if dimension <= 384:
+            commutator = H * (ms_diag[None, :] - ms_diag[:, None])
+            commutator_norm = np.linalg.norm(commutator, ord="fro")
+        else:
+            commutator_sq = 0.0
+            chunk = 64
+            for start in range(0, dimension, chunk):
+                stop = min(dimension, start + chunk)
+                delta = ms_diag[None, :] - ms_diag[start:stop, None]
+                block = H[start:stop]
+                commutator_sq += np.sum(np.abs(block) ** 2 * (delta ** 2))
+            commutator_norm = float(np.sqrt(commutator_sq))
         scale = max(
             np.linalg.norm(H, ord="fro") * np.linalg.norm(ms_diag),
             1.0,
         )
-        if comm_norm > tol * scale:
+        if commutator_norm > tol * scale:
             raise ValueError(
                 "Cannot restrict to a fixed Ms sector because H does not commute "
                 "with S^z_tot within tolerance. Use full-space diagonalization "
                 "(use_ms_blocks=False) or remove non-conserving terms."
             )
+
+    def _sz_groups(self) -> Tuple[Tuple[float, np.ndarray], ...]:
+        """Product-basis indices of each exact total-Sz sector."""
+        if self._sz_groups_cache is None:
+            ms_diag = self.space.total_sz_diagonal()
+            unique_ms = np.unique(np.rint(2.0 * ms_diag).astype(int)) / 2.0
+            self._sz_groups_cache = tuple(
+                (float(ms), np.flatnonzero(ms_diag == ms)) for ms in unique_ms
+            )
+        return self._sz_groups_cache
 
     def restrict_to_ms(self, H: np.ndarray, ms_target: float, tol: float = 1e-12) -> Tuple[np.ndarray, np.ndarray]:
         """Return a conserved Ms block and its product-basis indices.
@@ -439,48 +556,118 @@ class SpinSystem:
         """
         eig_tol = _validate_tolerance(eig_tol, "eig_tol")
         ms_tol = _validate_tolerance(ms_tol, "ms_tol")
-        H = self.hamiltonian()
         if use_ms_blocks is None:
             use_ms_blocks = self.commutes_with_total_sz()
-
-        if use_ms_blocks:
-            self._validate_ms_conservation(H, 10 * ms_tol)
-            ms_diag = self.space.total_sz_diagonal()
-            # Total M_s is always an integer or half-integer for physical spins.
-            unique_ms = np.unique(np.rint(2.0 * ms_diag).astype(int)) / 2.0
-
-            all_evals: List[float] = []
-            all_vecs: List[np.ndarray] = []
-
-            for ms in unique_ms:
-                idx = np.flatnonzero(ms_diag == ms)
-                Hblk = H[np.ix_(idx, idx)]
-                if Hblk.size == 0:
-                    continue
-                evals_blk, evecs_blk = np.linalg.eigh(Hblk)
-                # Only a sector's lowest manifold can contribute to the global
-                # ground manifold; avoid embedding every excited eigenvector.
-                local_gs = np.flatnonzero(evals_blk - evals_blk[0] < eig_tol)
-                for k in local_gs:
-                    e, v = evals_blk[k], evecs_blk[:, k]
-                    all_evals.append(float(np.real_if_close(e)))
-                    all_vecs.append(self._embed_sector_vector(v, idx, self.total_dim))
-
-            order = np.argsort(all_evals)
-            evals = np.asarray([all_evals[k] for k in order], dtype=float)
-            vecs = np.asarray([all_vecs[k] for k in order], dtype=complex)
         else:
-            evals, evecs = np.linalg.eigh(H)
-            evals = np.asarray(np.real_if_close(evals), dtype=float)
-            vecs = evecs.T.copy()
+            use_ms_blocks = bool(use_ms_blocks)
+        cache_key = (use_ms_blocks, float(eig_tol), float(ms_tol))
+        cached = self._gs_cache.get(cache_key)
+        if cached is None:
+            cached = self._ground_state_from_hamiltonian(
+                self.hamiltonian(),
+                use_ms_blocks=use_ms_blocks,
+                eig_tol=eig_tol,
+                ms_tol=ms_tol,
+            )
+            self._gs_cache[cache_key] = cached
+        # Return a copy so a caller can rescale or reorder the vectors without
+        # changing the manifold reused by later observables.
+        return GroundStateManifold(
+            energy=cached.energy,
+            vectors=cached.vectors.copy(),
+            degeneracy=cached.degeneracy,
+        )
 
+    def _ground_state_from_hamiltonian(
+        self,
+        H: np.ndarray,
+        *,
+        use_ms_blocks: bool,
+        eig_tol: float,
+        ms_tol: float,
+    ) -> GroundStateManifold:
+        if use_ms_blocks:
+            # The bond list already decides Sz conservation. The dense commutator
+            # runs only when transverse DMI is present and might still be negligible.
+            if not self.commutes_with_total_sz(tol=10 * ms_tol):
+                self._validate_ms_conservation(H, 10 * ms_tol)
+            blocks = [
+                (idx, H[np.ix_(idx, idx)])
+                for _, idx in self._sz_groups()
+            ]
+            return self._ground_state_from_blocks(blocks, eig_tol)
+
+        evals, evecs = np.linalg.eigh(H)
+        evals = np.asarray(np.real_if_close(evals), dtype=float)
         E0 = float(evals[0])
-        gs_idx = np.where(np.abs(evals - E0) < eig_tol)[0]
-        gs_vecs = vecs[gs_idx]
+        gs_idx = np.flatnonzero(np.abs(evals - E0) < eig_tol)
+        vectors = np.asarray(evecs[:, gs_idx].T, dtype=complex)
+        return GroundStateManifold(energy=E0, vectors=vectors, degeneracy=int(gs_idx.size))
+
+    def _append_sector_ground_states(
+        self,
+        idx: np.ndarray,
+        evals_blk: np.ndarray,
+        evecs_blk: np.ndarray,
+        eig_tol: float,
+        energies: List[float],
+        vectors: List[np.ndarray],
+    ) -> None:
+        # Only a sector's lowest manifold can contribute to the global ground
+        # manifold; avoid embedding every excited eigenvector.
+        local_gs = np.flatnonzero(evals_blk - evals_blk[0] < eig_tol)
+        for k in local_gs:
+            energies.append(float(np.real_if_close(evals_blk[k])))
+            vectors.append(self._embed_sector_vector(evecs_blk[:, k], idx, self.total_dim))
+
+    def _ground_state_from_blocks(
+        self,
+        blocks: Sequence[Tuple[np.ndarray, np.ndarray]],
+        eig_tol: float,
+    ) -> GroundStateManifold:
+        energies: List[float] = []
+        vectors: List[np.ndarray] = []
+        deferred: List[Tuple[np.ndarray, np.ndarray, float]] = []
+        # Eigenvectors of a large sector cost more than its eigenvalues. Sectors
+        # above this size are screened with eigvalsh and fully diagonalized only
+        # when they can contain the ground manifold.
+        eigenvector_cutoff = 192
+        for idx, block in blocks:
+            if block.size == 0:
+                continue
+            if block.shape[0] <= eigenvector_cutoff:
+                evals_blk, evecs_blk = np.linalg.eigh(block)
+                self._append_sector_ground_states(idx, evals_blk, evecs_blk, eig_tol, energies, vectors)
+            else:
+                lowest = float(np.real_if_close(np.linalg.eigvalsh(block)[0]))
+                deferred.append((idx, block, lowest))
+
+        if deferred:
+            floor_candidates = [item[2] for item in deferred]
+            if energies:
+                floor_candidates.append(min(energies))
+            floor = min(floor_candidates)
+            # eigvalsh and eigh can disagree by a few ulps. The extra window only
+            # decides which sectors to diagonalize; the caller still filters with eig_tol.
+            window = eig_tol + 1e-8 * (1.0 + abs(floor))
+            for idx, block, lowest in deferred:
+                if lowest > floor + window:
+                    continue
+                evals_blk, evecs_blk = np.linalg.eigh(block)
+                self._append_sector_ground_states(idx, evals_blk, evecs_blk, eig_tol, energies, vectors)
+
+        if not energies:
+            raise RuntimeError("No eigenvalue was computed.")
+
+        order = np.argsort(energies)
+        ordered_energies = np.asarray([energies[k] for k in order], dtype=float)
+        ordered_vectors = np.asarray([vectors[k] for k in order], dtype=complex)
+        E0 = float(ordered_energies[0])
+        gs_idx = np.flatnonzero(np.abs(ordered_energies - E0) < eig_tol)
         return GroundStateManifold(
             energy=E0,
-            vectors=gs_vecs,
-            degeneracy=len(gs_idx),
+            vectors=ordered_vectors[gs_idx],
+            degeneracy=int(gs_idx.size),
         )
 
     @staticmethod
@@ -573,48 +760,7 @@ class SpinSystem:
             eig_tol=eig_tol,
             ms_tol=ms_tol,
         )
-
-        per_bond: Dict[Tuple[int, int], float] = {}
-        emin_total = 0.0
-        emax_total = 0.0
-
-        for bond in self.bonds:
-            hloc = self.local_bond_hamiltonian(bond)
-            evals = np.linalg.eigvalsh(hloc)
-            emin = float(np.real_if_close(evals[0]))
-            emax = float(np.real_if_close(evals[-1]))
-            emin_total += emin
-            emax_total += emax
-
-            e_avg = 0.0
-            for psi in gs.vectors:
-                e_avg += self.bond_energy_expectation_in_state(psi, bond)
-            e_avg /= gs.degeneracy
-
-            denom = emax - emin
-            if abs(denom) < eig_tol:
-                per_bond[(bond.i, bond.j)] = 0.0
-            else:
-                per_bond[(bond.i, bond.j)] = (e_avg - emin) / denom
-
-        total = float(sum(per_bond.values()))
-        average = total / len(self.bonds) if self.bonds else 0.0
-
-        denom_global = emax_total - emin_total
-        if abs(denom_global) < eig_tol:
-            global_metric = 0.0
-        else:
-            global_metric = (gs.energy - emin_total) / denom_global
-
-        return FrustrationResult(
-            ground_energy=gs.energy,
-            degeneracy=gs.degeneracy,
-            per_bond=per_bond,
-            average=average,
-            total=total,
-            global_metric=float(global_metric),
-            definition="energy",
-        )
+        return self._energy_frustration_from_ground_state(gs, eig_tol)
 
     def energy_lower_bound_gap(
         self,
@@ -688,26 +834,7 @@ class SpinSystem:
             eig_tol=eig_tol,
             ms_tol=ms_tol,
         )
-
-        f_bonds: Dict[Tuple[int, int], float] = {}
-        for bond in self.bonds:
-            overlap_sum = 0.0
-            for psi in gs.vectors:
-                overlap_sum += self.bond_projector_overlap_in_state(psi, bond, eig_tol=eig_tol)
-            overlap = overlap_sum / gs.degeneracy
-            f_bonds[(bond.i, bond.j)] = 1.0 - overlap
-
-        total = float(sum(f_bonds.values()))
-        average = total / len(self.bonds) if self.bonds else 0.0
-        return FrustrationResult(
-            ground_energy=gs.energy,
-            degeneracy=gs.degeneracy,
-            per_bond=f_bonds,
-            average=average,
-            total=total,
-            global_metric=average,
-            definition="projector",
-        )
+        return self._projector_frustration_from_ground_state(gs, eig_tol)
 
     def frustration_by_definition(
         self,
@@ -825,52 +952,292 @@ class SpinSystem:
         if not np.all(np.isfinite(j_values)):
             raise ValueError("scan values must be finite.")
 
-        energies = np.empty(j_values.size, dtype=float)
-        degeneracies = np.empty(j_values.size, dtype=int)
-        global_average = np.empty(j_values.size, dtype=float)
-        global_total = np.empty(j_values.size, dtype=float)
-        global_metric = np.empty(j_values.size, dtype=float)
+        return self._scan_varied_bonds(
+            bond_indices=(bond_index,),
+            anchor_index=bond_index,
+            anchor_bond=target_bond,
+            scan_values=j_values,
+            scan_param=scan_param,
+            frustration_definition=frustration_definition,
+            use_ms_blocks=use_ms_blocks,
+            eig_tol=eig_tol,
+            ms_tol=ms_tol,
+        )
+
+    def _local_parameter_parts(self, bond: Bond, scan_param: str) -> Tuple[Optional[np.ndarray], np.ndarray]:
+        """Split h_ij into a piece independent of ``scan_param`` and its generator."""
+        dot, gx, gy, gz = self._pair_generators(bond.i, bond.j)
+        Dx, Dy, Dz = bond.D
+        if scan_param == "J":
+            fixed = (Dx * gx + Dy * gy + Dz * gz) if (Dx or Dy or Dz) else None
+            return fixed, dot
+        if scan_param == "Dx":
+            fixed = bond.J * dot
+            if Dy or Dz:
+                fixed = fixed + (Dy * gy + Dz * gz)
+            return fixed, gx
+        if scan_param == "Dy":
+            fixed = bond.J * dot
+            if Dx or Dz:
+                fixed = fixed + (Dx * gx + Dz * gz)
+            return fixed, gy
+        fixed = bond.J * dot
+        if Dx or Dy:
+            fixed = fixed + (Dx * gx + Dy * gy)
+        return fixed, gz
+
+    def _match_operator_dtype(self, operator: np.ndarray, dtype: np.dtype) -> np.ndarray:
+        if dtype == np.float64 and np.iscomplexobj(operator):
+            return np.real(operator)
+        return np.asarray(operator, dtype=dtype)
+
+    def _shifted_hamiltonians(
+        self,
+        bond_indices: Sequence[int],
+        scan_param: str,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Return ``(H_fixed, H_generator)`` for ``H(value) = H_fixed + value * H_generator``.
+
+        Every listed bond receives the same replacement value of ``scan_param``.
+        """
+        varied = set(int(index) for index in bond_indices)
+        dtype = np.dtype(np.complex128)
+        if scan_param == "J" and self._hamiltonian_dtype() == np.float64:
+            dtype = np.dtype(np.float64)
+        fixed = np.zeros((self.total_dim, self.total_dim), dtype=dtype)
+        generator = np.zeros((self.total_dim, self.total_dim), dtype=dtype)
+        for index, bond in enumerate(self.bonds):
+            if index not in varied:
+                local = self._match_operator_dtype(self.local_bond_hamiltonian(bond), dtype)
+                self.space.accumulate_two_site_operator(fixed, local, bond.i, bond.j)
+                continue
+            fixed_local, generator_local = self._local_parameter_parts(bond, scan_param)
+            if fixed_local is not None:
+                self.space.accumulate_two_site_operator(
+                    fixed,
+                    self._match_operator_dtype(fixed_local, dtype),
+                    bond.i,
+                    bond.j,
+                )
+            self.space.accumulate_two_site_operator(
+                generator,
+                self._match_operator_dtype(generator_local, dtype),
+                bond.i,
+                bond.j,
+            )
+        return fixed, generator
+
+    def _bonds_at_parameter(
+        self,
+        bond_indices: Sequence[int],
+        scan_param: str,
+        value: float,
+    ) -> Tuple[Bond, ...]:
+        varied = set(int(index) for index in bond_indices)
+        updated: List[Bond] = []
+        component = {"Dx": 0, "Dy": 1, "Dz": 2}.get(scan_param)
+        for index, bond in enumerate(self.bonds):
+            if index not in varied:
+                updated.append(bond)
+                continue
+            if scan_param == "J":
+                updated.append(Bond(i=bond.i, j=bond.j, J=float(value), D=bond.D))
+            else:
+                dvec = list(bond.D)
+                dvec[component] = float(value)
+                updated.append(Bond(i=bond.i, j=bond.j, J=bond.J, D=tuple(dvec)))
+        return tuple(updated)
+
+    def _frustration_for_bonds(
+        self,
+        bonds: Sequence[Bond],
+        gs: GroundStateManifold,
+        definition: str,
+        eig_tol: float,
+    ) -> FrustrationResult:
+        if definition == "projector":
+            return self._projector_frustration_from_ground_state(gs, eig_tol, bonds)
+        return self._energy_frustration_from_ground_state(gs, eig_tol, bonds)
+
+    def _projector_frustration_from_ground_state(
+        self,
+        gs: GroundStateManifold,
+        eig_tol: float,
+        bonds: Optional[Sequence[Bond]] = None,
+    ) -> FrustrationResult:
+        if bonds is None:
+            bonds = self.bonds
+        f_bonds: Dict[Tuple[int, int], float] = {}
+        for bond in bonds:
+            overlap_sum = 0.0
+            for psi in gs.vectors:
+                overlap_sum += self.bond_projector_overlap_in_state(psi, bond, eig_tol=eig_tol)
+            overlap = overlap_sum / gs.degeneracy
+            f_bonds[(bond.i, bond.j)] = 1.0 - overlap
+
+        total = float(sum(f_bonds.values()))
+        average = total / len(bonds) if bonds else 0.0
+        return FrustrationResult(
+            ground_energy=gs.energy,
+            degeneracy=gs.degeneracy,
+            per_bond=f_bonds,
+            average=average,
+            total=total,
+            global_metric=average,
+            definition="projector",
+        )
+
+    def _energy_frustration_from_ground_state(
+        self,
+        gs: GroundStateManifold,
+        eig_tol: float,
+        bonds: Optional[Sequence[Bond]] = None,
+    ) -> FrustrationResult:
+        if bonds is None:
+            bonds = self.bonds
+        per_bond: Dict[Tuple[int, int], float] = {}
+        emin_total = 0.0
+        emax_total = 0.0
+
+        for bond in bonds:
+            hloc = self.local_bond_hamiltonian(bond)
+            evals = np.linalg.eigvalsh(hloc)
+            emin = float(np.real_if_close(evals[0]))
+            emax = float(np.real_if_close(evals[-1]))
+            emin_total += emin
+            emax_total += emax
+
+            e_avg = 0.0
+            for psi in gs.vectors:
+                e_avg += self.bond_energy_expectation_in_state(psi, bond)
+            e_avg /= gs.degeneracy
+
+            denom = emax - emin
+            if abs(denom) < eig_tol:
+                per_bond[(bond.i, bond.j)] = 0.0
+            else:
+                per_bond[(bond.i, bond.j)] = (e_avg - emin) / denom
+
+        total = float(sum(per_bond.values()))
+        average = total / len(bonds) if bonds else 0.0
+
+        denom_global = emax_total - emin_total
+        if abs(denom_global) < eig_tol:
+            global_metric = 0.0
+        else:
+            global_metric = (gs.energy - emin_total) / denom_global
+
+        return FrustrationResult(
+            ground_energy=gs.energy,
+            degeneracy=gs.degeneracy,
+            per_bond=per_bond,
+            average=average,
+            total=total,
+            global_metric=float(global_metric),
+            definition="energy",
+        )
+
+    def _scan_varied_bonds(
+        self,
+        *,
+        bond_indices: Sequence[int],
+        anchor_index: int,
+        anchor_bond: Bond,
+        scan_values: np.ndarray,
+        scan_param: str,
+        frustration_definition: str,
+        use_ms_blocks: Optional[bool],
+        eig_tol: float,
+        ms_tol: float,
+    ) -> CouplingScanResult:
+        """
+        Sweep one coupling component, shared by ``bond_indices``, without rebuilding
+        the unchanged part of the Hamiltonian.
+        """
+        eig_tol = _validate_tolerance(eig_tol, "eig_tol")
+        ms_tol = _validate_tolerance(ms_tol, "ms_tol")
+        definition = str(frustration_definition).strip().lower()
+        if definition not in {"projector", "energy"}:
+            raise ValueError("definition must be 'projector' or 'energy'.")
+
+        # Dx and Dy move amplitude between Sz sectors, so that family of
+        # Hamiltonians is not block diagonal even when the starting point is.
+        parameter_keeps_sectors = scan_param in {"J", "Dz"}
+        if use_ms_blocks is None:
+            use_blocks = parameter_keeps_sectors and self.commutes_with_total_sz()
+        else:
+            use_blocks = bool(use_ms_blocks)
+        block_workspace = (
+            use_blocks
+            and parameter_keeps_sectors
+            and self.commutes_with_total_sz(tol=10 * ms_tol)
+        )
+
+        fixed, generator = self._shifted_hamiltonians(bond_indices, scan_param)
+        dense_work = None
+        block_fixed: List[Tuple[np.ndarray, np.ndarray]] = []
+        block_gen: List[np.ndarray] = []
+        block_work: List[np.ndarray] = []
+        if block_workspace:
+            for _, idx in self._sz_groups():
+                block_fixed.append((idx, fixed[np.ix_(idx, idx)]))
+                block_gen.append(generator[np.ix_(idx, idx)])
+                block_work.append(np.empty_like(block_fixed[-1][1]))
+            del fixed, generator
+        else:
+            dense_work = np.empty_like(fixed)
+
+        point_count = scan_values.size
+        energies = np.empty(point_count, dtype=float)
+        degeneracies = np.empty(point_count, dtype=int)
+        global_average = np.empty(point_count, dtype=float)
+        global_total = np.empty(point_count, dtype=float)
+        global_metric = np.empty(point_count, dtype=float)
         per_bond_series = {
-            (b.i, b.j): np.empty(j_values.size, dtype=float)
-            for b in self.bonds
+            (bond.i, bond.j): np.empty(point_count, dtype=float)
+            for bond in self.bonds
         }
 
-        for k, value in enumerate(j_values):
-            if scan_param == "J":
-                scanned = self.with_bond_coupling(bond_index, float(value))
+        for k, value in enumerate(scan_values):
+            if block_workspace:
+                blocks = []
+                for (idx, fixed_block), gen_block, work in zip(block_fixed, block_gen, block_work):
+                    np.multiply(gen_block, value, out=work)
+                    np.add(fixed_block, work, out=work)
+                    blocks.append((idx, work))
+                gs = self._ground_state_from_blocks(blocks, eig_tol)
             else:
-                new_bonds = list(self.bonds)
-                old = new_bonds[bond_index]
-                dvec = list(map(float, old.D))
-                dvec[{"Dx": 0, "Dy": 1, "Dz": 2}[scan_param]] = float(value)
-                new_bonds[bond_index] = Bond(i=old.i, j=old.j, J=float(old.J), D=tuple(dvec))
-                scanned = SpinSystem(spins=self.spins, bonds=new_bonds)
-            fr = scanned.frustration_by_definition(
-                definition=frustration_definition,
-                use_ms_blocks=use_ms_blocks,
-                eig_tol=eig_tol,
-                ms_tol=ms_tol,
-            )
-            energies[k] = fr.ground_energy
-            degeneracies[k] = fr.degeneracy
-            global_average[k] = fr.average
-            global_total[k] = fr.total
-            global_metric[k] = fr.global_metric
-            for bond_key, value in fr.per_bond.items():
-                per_bond_series[bond_key][k] = value
+                np.multiply(generator, value, out=dense_work)
+                np.add(fixed, dense_work, out=dense_work)
+                gs = self._ground_state_from_hamiltonian(
+                    dense_work,
+                    use_ms_blocks=use_blocks,
+                    eig_tol=eig_tol,
+                    ms_tol=ms_tol,
+                )
+            point_bonds = self._bonds_at_parameter(bond_indices, scan_param, float(value))
+            result = self._frustration_for_bonds(point_bonds, gs, definition, eig_tol)
+            energies[k] = result.ground_energy
+            degeneracies[k] = result.degeneracy
+            global_average[k] = result.average
+            global_total[k] = result.total
+            global_metric[k] = result.global_metric
+            for bond_key, frustration_value in result.per_bond.items():
+                per_bond_series[bond_key][k] = frustration_value
 
         return CouplingScanResult(
-            scanned_bond=(target_bond.i, target_bond.j),
-            bond_index=bond_index,
+            scanned_bond=(anchor_bond.i, anchor_bond.j),
+            bond_index=anchor_index,
             scan_param=scan_param,
-            j_values=j_values,
+            j_values=scan_values,
             ground_energies=energies,
             degeneracies=degeneracies,
             global_average=global_average,
             global_total=global_total,
             global_metric=global_metric,
             per_bond=per_bond_series,
-            definition=str(frustration_definition).strip().lower(),
+            definition=definition,
         )
 
     def plot_bond_coupling_scan(

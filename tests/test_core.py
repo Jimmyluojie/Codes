@@ -112,6 +112,15 @@ class HamiltonianTests(unittest.TestCase):
         reverse = SpinSystem([.5, 1], [Bond(1, 0, .7, (-.2, .3, -.4))])
         assert_allclose(forward.hamiltonian(), reverse.hamiltonian())
 
+    def test_heisenberg_storage_is_real_and_dmi_storage_is_complex(self):
+        heisenberg = SpinSystem.from_ring([.5] * 4, [1.] * 4)
+        matrix = heisenberg.hamiltonian()
+        self.assertEqual(matrix.dtype, np.float64)
+        assert_allclose(matrix, matrix.T, atol=1e-14)
+        assert_allclose(matrix, reference_hamiltonian(heisenberg), atol=1e-14)
+        dmi = SpinSystem([.5, .5], [Bond(0, 1, 1., (0., 0., .2))])
+        self.assertEqual(dmi.hamiltonian().dtype, np.complex128)
+
     def test_known_dimer_spectra_and_frustration(self):
         for coupling, spectrum, degeneracy in (
             (1, [-.75, .25, .25, .25], 1),
