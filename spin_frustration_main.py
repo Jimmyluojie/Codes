@@ -743,7 +743,6 @@ def plot_frustration_vs_d_over_j(
     comp = str(d_component).strip().lower()
     if comp not in {"x", "y", "z"}:
         raise ValueError("d_component must be one of: 'x', 'y', 'z'.")
-    comp_idx = {"x": 0, "y": 1, "z": 2}[comp]
 
     d_values = np.asarray(d_values, dtype=float)
     if d_values.ndim != 1 or d_values.size == 0:
@@ -768,52 +767,19 @@ def plot_frustration_vs_d_over_j(
     )
     ratios = d_values / j_ref
 
-    energies = np.empty(d_values.size, dtype=float)
-    degeneracies = np.empty(d_values.size, dtype=int)
-    global_average = np.empty(d_values.size, dtype=float)
-    global_total = np.empty(d_values.size, dtype=float)
-    global_metric = np.empty(d_values.size, dtype=float)
-    per_bond_series = {
-        (b.i, b.j): np.empty(d_values.size, dtype=float)
-        for b in system.bonds
-    }
-
-    for k, dval in enumerate(d_values):
-        new_bonds = list(system.bonds)
-        for idx in varied_indices:
-            old = new_bonds[idx]
-            dvec = list(map(float, old.D))
-            dvec[comp_idx] = float(dval)
-            new_bonds[idx] = Bond(i=old.i, j=old.j, J=float(old.J), D=tuple(dvec))
-
-        scanned = SpinSystem(spins=system.spins, bonds=new_bonds)
-        fr = scanned.frustration_by_definition(
-            definition=frustration_definition,
-            use_ms_blocks=use_ms_blocks,
-            eig_tol=eig_tol,
-            ms_tol=ms_tol,
-        )
-        energies[k] = fr.ground_energy
-        degeneracies[k] = fr.degeneracy
-        global_average[k] = fr.average
-        global_total[k] = fr.total
-        global_metric[k] = fr.global_metric
-        for bond_key, value in fr.per_bond.items():
-            per_bond_series[bond_key][k] = value
-
-    scan_like = CouplingScanResult(
-        scanned_bond=(anchor_obj.i, anchor_obj.j),
-        bond_index=anchor_index,
-        scan_param=f"D{comp}",
-        j_values=ratios,
-        ground_energies=energies,
-        degeneracies=degeneracies,
-        global_average=global_average,
-        global_total=global_total,
-        global_metric=global_metric,
-        per_bond=per_bond_series,
-        definition=str(frustration_definition).strip().lower(),
+    scan_like = system._scan_varied_bonds(
+        bond_indices=tuple(varied_indices),
+        anchor_index=anchor_index,
+        anchor_bond=anchor_obj,
+        scan_values=d_values,
+        scan_param={"x": "Dx", "y": "Dy", "z": "Dz"}[comp],
+        frustration_definition=frustration_definition,
+        use_ms_blocks=use_ms_blocks,
+        eig_tol=eig_tol,
+        ms_tol=ms_tol,
     )
+    # The plotted coordinate is D/J; the diagonalization above uses the raw D values.
+    scan_like.j_values = ratios
 
     if xlabel is None:
         comp_tex = {"x": "D^x", "y": "D^y", "z": "D^z"}[comp]
@@ -1100,12 +1066,13 @@ def infer_kahn_ms_target(
         )
 
     H = system.hamiltonian()
+    ms_diag = system.space.total_sz_diagonal()
     sector_mins = []
     for ms in _kahn_unique_ms_values(system):
-        Hblk, _ = system.restrict_to_ms(H, ms, tol=10 * ms_tol)
-        if Hblk.size == 0:
+        idx = np.flatnonzero(np.abs(ms_diag - ms) < 10 * ms_tol)
+        if idx.size == 0:
             continue
-        evals = np.linalg.eigvalsh(Hblk)
+        evals = np.linalg.eigvalsh(H[np.ix_(idx, idx)])
         sector_mins.append((float(np.real_if_close(evals[0])), float(ms)))
 
     if not sector_mins:
@@ -1114,6 +1081,51 @@ def infer_kahn_ms_target(
     global_min = min(E for E, _ in sector_mins)
     candidate_ms = [ms for E, ms in sector_mins if abs(E - global_min) < eig_tol]
     return float(max(candidate_ms))
+
+
+def _kahn_populations_in_sector(
+    system: SpinSystem,
+    eigensystem: Tuple[np.ndarray, np.ndarray],
+    idx: np.ndarray,
+    *,
+    selected_sites: Sequence[int],
+    temperature: float,
+    g_factor: float,
+    k_B_value: float,
+    eig_tol: float,
+) -> Tuple[Dict[int, float], float]:
+    """Equal-weight or canonical populations inside one already diagonalized Ms sector."""
+    evals, evecs = eigensystem
+    evals = np.asarray(np.real_if_close(evals), dtype=float)
+    evecs = np.asarray(evecs, dtype=complex)
+    E0 = float(evals[0])
+    if temperature == 0:
+        state_idx = np.where(np.abs(evals - E0) < eig_tol)[0]
+        weights = np.full(state_idx.size, 1.0 / state_idx.size, dtype=float)
+    else:
+        shifted = evals - E0
+        boltz = np.ones_like(shifted)
+        excited = shifted > 0
+        # Form positive energy ratios in log space so k_B*T cannot underflow
+        # and turn the ground state's Boltzmann weight into 0/0.
+        with np.errstate(over="ignore", under="ignore"):
+            log_ratios = np.log(shifted[excited]) - math.log(k_B_value) - math.log(temperature)
+            boltz[excited] = np.exp(-np.exp(log_ratios))
+        Z = np.sum(boltz)
+        if not np.isfinite(Z) or Z <= 0:
+            raise RuntimeError("Invalid partition function in Kahn population average.")
+        state_idx = np.arange(evals.size)
+        weights = boltz / Z
+
+    # Sz is diagonal in the product basis, so the sector's diagonal density
+    # suffices; avoid embedding every eigenvector and multiplying full matrices.
+    basis_probabilities = np.abs(evecs[:, state_idx]) ** 2 @ weights
+    basis_indices = np.unravel_index(idx, system.dims)
+    populations: Dict[int, float] = {}
+    for site in selected_sites:
+        local_ms = system.spins[site] - basis_indices[site]
+        populations[site] = float(g_factor * np.dot(local_ms, basis_probabilities))
+    return populations, E0
 
 
 def kahn_spin_populations(
@@ -1173,41 +1185,20 @@ def kahn_spin_populations(
         raise ValueError("ms_target must be finite.")
 
     H = system.hamiltonian()
-    Hblk, idx = system.restrict_to_ms(H, ms_target, tol=10 * ms_tol)
+    ms_diag = system.space.total_sz_diagonal()
+    idx = np.flatnonzero(np.abs(ms_diag - ms_target) < 10 * ms_tol)
     if idx.size == 0:
         raise ValueError(f"Ms sector {ms_target:g} is absent from this system.")
-    evals, evecs = np.linalg.eigh(Hblk)
-    evals = np.asarray(np.real_if_close(evals), dtype=float)
-    evecs = np.asarray(evecs, dtype=complex)
-
-    E0 = float(evals[0])
-    if temperature == 0:
-        state_idx = np.where(np.abs(evals - E0) < eig_tol)[0]
-        weights = np.full(state_idx.size, 1.0 / state_idx.size, dtype=float)
-    else:
-        shifted = evals - E0
-        boltz = np.ones_like(shifted)
-        excited = shifted > 0
-        # Form positive energy ratios in log space so k_B*T cannot underflow
-        # and turn the ground state's Boltzmann weight into 0/0.
-        with np.errstate(over="ignore", under="ignore"):
-            log_ratios = np.log(shifted[excited]) - math.log(k_B_value) - math.log(temperature)
-            boltz[excited] = np.exp(-np.exp(log_ratios))
-        Z = np.sum(boltz)
-        if not np.isfinite(Z) or Z <= 0:
-            raise RuntimeError("Invalid partition function in Kahn population average.")
-        state_idx = np.arange(evals.size)
-        weights = boltz / Z
-
-    # Sz is diagonal in the product basis, so the sector's diagonal density
-    # suffices; avoid embedding every eigenvector and multiplying full matrices.
-    basis_probabilities = np.abs(evecs[:, state_idx]) ** 2 @ weights
-    basis_indices = np.unravel_index(idx, system.dims)
-    populations: Dict[int, float] = {}
-    for site in selected_sites:
-        local_ms = system.spins[site] - basis_indices[site]
-        populations[site] = float(g_factor * np.dot(local_ms, basis_probabilities))
-
+    populations, E0 = _kahn_populations_in_sector(
+        system,
+        np.linalg.eigh(H[np.ix_(idx, idx)]),
+        idx,
+        selected_sites=selected_sites,
+        temperature=temperature,
+        g_factor=g_factor,
+        k_B_value=k_B_value,
+        eig_tol=eig_tol,
+    )
     return populations, ms_target, E0
 
 
@@ -1301,19 +1292,72 @@ def scan_kahn_spin_populations(
     sector_ground_energies = np.empty(j_values.size, dtype=float)
     ms_targets = np.empty(j_values.size, dtype=float)
     resolved_k_B = resolve_k_b(k_B, energy_unit=k_B_unit)
+    # Validate thermal inputs once. J does not change Sz conservation or the sector layout.
+    if not np.isfinite(temperature) or float(temperature) < 0:
+        raise ValueError("temperature must be finite and non-negative.")
+    if not np.isfinite(float(g_factor)):
+        raise ValueError("g_factor must be finite.")
+    eig_tol = _validate_tolerance(eig_tol, "eig_tol")
+    ms_tol = _validate_tolerance(ms_tol, "ms_tol")
+    if not system.commutes_with_total_sz(tol=10 * ms_tol):
+        raise ValueError(
+            "Kahn spin populations require a conserved total S^z in this helper."
+        )
+    fixed_ms = None if ms_target is None else float(ms_target)
+    if fixed_ms is not None and not np.isfinite(fixed_ms):
+        raise ValueError("ms_target must be finite.")
 
+    fixed_h, generator_h = system._shifted_hamiltonians((bond_index,), "J")
+    ms_diag = system.space.total_sz_diagonal()
+    sector_blocks = []
+    for ms in _kahn_unique_ms_values(system):
+        idx = np.flatnonzero(np.abs(ms_diag - ms) < 10 * ms_tol)
+        if idx.size == 0:
+            continue
+        sector_blocks.append((
+            float(ms),
+            idx,
+            fixed_h[np.ix_(idx, idx)],
+            generator_h[np.ix_(idx, idx)],
+        ))
+    del fixed_h, generator_h
+    if fixed_ms is not None and not any(np.isclose(ms, fixed_ms, atol=10 * ms_tol, rtol=0.0) for ms, _, _, _ in sector_blocks):
+        raise ValueError(f"Ms sector {fixed_ms:g} is absent from this system.")
+
+    temperature = float(temperature)
+    g_factor = float(g_factor)
     for k, Jprime in enumerate(j_values):
-        scanned = system.with_bond_coupling(bond_index, float(Jprime))
-        pops, used_ms, E0_sector = kahn_spin_populations(
-            scanned,
+        lowest: List[Tuple[float, float, np.ndarray, np.ndarray]] = []
+        chosen = None
+        for ms, idx, fixed_block, gen_block in sector_blocks:
+            if fixed_ms is not None and not np.isclose(ms, fixed_ms, atol=10 * ms_tol, rtol=0.0):
+                continue
+            block = fixed_block + float(Jprime) * gen_block
+            if fixed_ms is None:
+                lowest_energy = float(np.real_if_close(np.linalg.eigvalsh(block)[0]))
+                lowest.append((lowest_energy, ms, idx, block))
+            else:
+                chosen = (ms, idx, block)
+        if fixed_ms is None:
+            global_min = min(energy for energy, _, _, _ in lowest)
+            candidate_ms = [ms for energy, ms, _, _ in lowest if abs(energy - global_min) < eig_tol]
+            used_ms = float(max(candidate_ms))
+            _, idx, block = next(
+                (ms, sector_idx, sector_block)
+                for _, ms, sector_idx, sector_block in lowest
+                if ms == used_ms
+            )
+        else:
+            used_ms, idx, block = chosen
+        pops, E0_sector = _kahn_populations_in_sector(
+            system,
+            np.linalg.eigh(block),
+            idx,
             selected_sites=selected_sites,
-            ms_target=ms_target,
             temperature=temperature,
             g_factor=g_factor,
-            k_B=resolved_k_B,
-            k_B_unit=k_B_unit,
+            k_B_value=resolved_k_B,
             eig_tol=eig_tol,
-            ms_tol=ms_tol,
         )
         ms_targets[k] = used_ms
         sector_ground_energies[k] = E0_sector
@@ -1540,6 +1584,16 @@ def infer_total_spin_from_s2(
     return None
 
 
+def _apply_total_s2(system: SpinSystem, psi: np.ndarray) -> np.ndarray:
+    """Apply S_tot^2 without assembling the full-space spin matrices."""
+    acc = psi * sum(spin * (spin + 1.0) for spin in system.spins)
+    for i in range(system.n_sites):
+        for j in range(i + 1, system.n_sites):
+            dot = system._pair_generators(i, j)[0]
+            acc = acc + 2.0 * system.space.apply_two_site_operator(psi, dot, i, j)
+    return acc
+
+
 def state_quantum_numbers(
     system: SpinSystem,
     psi: np.ndarray,
@@ -1557,14 +1611,35 @@ def state_quantum_numbers(
     - kahn_populations = 2 <S_i^z>
     """
     psi = _normalize_state_vector(psi)
-    ops = operator_cache if operator_cache is not None else build_total_spin_operators(system)
-    s2_op = ops["S2"]
-    sz_op = ops["Sz"]
-
-    s2_exp = _expectation_value(psi, s2_op)
-    sz_exp = _expectation_value(psi, sz_op)
-    s2_var = _operator_variance(psi, s2_op)
-    sz_var = _operator_variance(psi, sz_op)
+    if operator_cache is None:
+        # Sz is diagonal in the product basis, and S^2 is a sum of two-site dots.
+        # Both are applied directly so a spectrum report does not allocate four
+        # copies of the full Hilbert space.
+        s2_psi = _apply_total_s2(system, psi)
+        s2_exp = float(np.vdot(psi, s2_psi).real)
+        s2_var = max(float(np.vdot(s2_psi, s2_psi).real - s2_exp ** 2), 0.0)
+        probabilities = np.abs(psi) ** 2
+        ms_diag = system.space.total_sz_diagonal()
+        sz_exp = float(np.dot(ms_diag, probabilities))
+        sz_var = max(float(np.dot(ms_diag ** 2, probabilities) - sz_exp ** 2), 0.0)
+        site_diagonals = system.space.site_sz_diagonals()
+        local_sz = {
+            site: float(np.dot(site_diagonals[site], probabilities))
+            for site in range(system.n_sites)
+        }
+    else:
+        s2_op = operator_cache["S2"]
+        sz_op = operator_cache["Sz"]
+        s2_exp = _expectation_value(psi, s2_op)
+        sz_exp = _expectation_value(psi, sz_op)
+        s2_var = _operator_variance(psi, s2_op)
+        sz_var = _operator_variance(psi, sz_op)
+        s2_psi = None
+        ms_diag = None
+        local_sz = {
+            site: _expectation_value(psi, system.space.site_operator(site, "z"))
+            for site in range(system.n_sites)
+        }
 
     allowed_s = allowed_total_spins(system)
     S = infer_total_spin_from_s2(s2_exp, allowed_spins_values=allowed_s, tol=tol)
@@ -1575,15 +1650,16 @@ def state_quantum_numbers(
 
     s_residual = None
     if S is not None:
-        s_residual = float(np.linalg.norm((s2_op - S * (S + 1.0) * np.eye(system.total_dim)) @ psi))
+        if s2_psi is None:
+            s_residual = float(np.linalg.norm((s2_op - S * (S + 1.0) * np.eye(system.total_dim)) @ psi))
+        else:
+            s_residual = float(np.linalg.norm(s2_psi - S * (S + 1.0) * psi))
     ms_residual = None
     if Ms is not None:
-        ms_residual = float(np.linalg.norm((sz_op - Ms * np.eye(system.total_dim)) @ psi))
-
-    local_sz = {
-        site: _expectation_value(psi, system.space.site_operator(site, "z"))
-        for site in range(system.n_sites)
-    }
+        if ms_diag is None:
+            ms_residual = float(np.linalg.norm((sz_op - Ms * np.eye(system.total_dim)) @ psi))
+        else:
+            ms_residual = float(np.linalg.norm((ms_diag - Ms) * psi))
     kahn_populations = {site: 2.0 * val for site, val in local_sz.items()}
 
     residual_tol = math.sqrt(max(tol, 1e-16))
@@ -1693,25 +1769,28 @@ def diagonalize_system(
         use_ms_blocks = system.commutes_with_total_sz()
 
     if use_ms_blocks:
+        if not system.commutes_with_total_sz(tol=10 * ms_tol):
+            system._validate_ms_conservation(H, 10 * ms_tol)
         ms_diag = system.space.total_sz_diagonal()
         unique_ms = np.unique(np.rint(2.0 * ms_diag).astype(int)) / 2.0
-        all_evals: List[float] = []
-        all_vecs: List[np.ndarray] = []
+        energies = np.empty(system.total_dim, dtype=float)
+        vectors = np.empty((system.total_dim, system.total_dim), dtype=complex)
+        cursor = 0
         for ms in unique_ms:
-            Hblk, idx = system.restrict_to_ms(H, ms, tol=10 * ms_tol)
-            if Hblk.size == 0:
+            idx = np.flatnonzero(np.abs(ms_diag - ms) < 10 * ms_tol)
+            if idx.size == 0:
                 continue
-            evals_blk, evecs_blk = np.linalg.eigh(Hblk)
-            for e, v in zip(evals_blk, evecs_blk.T):
-                all_evals.append(float(np.real_if_close(e)))
-                all_vecs.append(system._embed_sector_vector(v, idx, system.total_dim))
-        order = np.argsort(all_evals)
-        evals = np.asarray([all_evals[k] for k in order], dtype=float)
-        vecs = np.asarray([all_vecs[k] for k in order], dtype=complex)
-    else:
-        evals, evecs = np.linalg.eigh(H)
-        evals = np.asarray(np.real_if_close(evals), dtype=float)
-        vecs = np.asarray(evecs.T, dtype=complex)
+            evals_blk, evecs_blk = np.linalg.eigh(H[np.ix_(idx, idx)])
+            count = int(evals_blk.size)
+            energies[cursor:cursor + count] = np.asarray(np.real_if_close(evals_blk), dtype=float)
+            vectors[cursor:cursor + count] = 0
+            vectors[cursor:cursor + count, idx] = evecs_blk.T
+            cursor += count
+        order = np.argsort(energies[:cursor])
+        return energies[order], vectors[order]
+    evals, evecs = np.linalg.eigh(H)
+    evals = np.asarray(np.real_if_close(evals), dtype=float)
+    vecs = np.asarray(evecs.T, dtype=complex)
     return evals, vecs
 
 
@@ -1727,12 +1806,11 @@ def spectrum_table(
     Build a convenient spectrum table with energy and inferred spin labels.
     """
     evals, vecs = diagonalize_system(system, use_ms_blocks=use_ms_blocks, ms_tol=ms_tol)
-    ops = build_total_spin_operators(system)
     if n_states is None:
         n_states = len(evals)
     rows: List[Dict[str, Any]] = []
     for idx, (E, psi) in enumerate(zip(evals[:n_states], vecs[:n_states])):
-        q = state_quantum_numbers(system, psi, operator_cache=ops, tol=tol)
+        q = state_quantum_numbers(system, psi, tol=tol)
         rows.append(
             {
                 "index": idx,
