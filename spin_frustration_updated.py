@@ -1,13 +1,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import prod
 from operator import index as integer_index
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
 
 
 ArrayLike = np.ndarray
@@ -64,19 +68,29 @@ def spin_matrices(j: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
     return I, Jx, Jy, Jz
 
 
+ZERO_TENSOR = ((0., 0., 0.),) * 3
+
+
 @dataclass(frozen=True)
 class Bond:
     """
     Ordered bond. The DMI vector is interpreted for the ordered pair (i, j)
     through D · (S_i x S_j). Reversing the bond order changes the sign of the
-    DMI contribution unless D is also negated.
+    DMI contribution unless D is also negated. gamma multiplies S_i^T gamma S_j
+    and may have nonzero trace; J is the separate dot-product coefficient.
     """
     i: int
     j: int
     J: float
     D: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    gamma: Tuple[Tuple[float, float, float], ...] = ZERO_TENSOR
 
     def __post_init__(self) -> None:
+        gamma = np.asarray(self.gamma, dtype=float)
+        if gamma.shape != (3, 3) or not np.isfinite(gamma).all() or not np.array_equal(gamma, gamma.T):
+            raise ValueError("gamma must be a finite symmetric 3x3 matrix.")
+        object.__setattr__(self, "gamma", tuple(tuple(map(float, row)) for row in gamma))
+
         object.__setattr__(self, "i", _validate_site_index(self.i))
         object.__setattr__(self, "j", _validate_site_index(self.j))
         if self.i == self.j:
@@ -107,6 +121,7 @@ class FrustrationResult:
     total: float
     global_metric: float
     definition: str
+    energy_penalty: Optional[float] = None  # unnormalized, in spin energy units
 
 
 @dataclass
@@ -134,7 +149,7 @@ class SpinHilbertSpace:
     Hilbert-space utilities for arbitrary local spins.
     """
 
-    def __init__(self, spins: Sequence[float]):
+    def __init__(self, spins: Sequence[float]) -> None:
         if len(spins) == 0:
             raise ValueError("At least one spin is required.")
         self.spins = tuple(_validate_spin(s) for s in spins)
@@ -358,17 +373,26 @@ class SpinSystem:
     - cached single-site operators and tensor-permutation layouts
     """
 
-    def __init__(self, spins: Sequence[float], bonds: Sequence[Bond]):
+    def __init__(
+        self, spins: Sequence[float], bonds: Sequence[Bond], *,
+        coordinates: Optional[Union[Sequence[Sequence[float]], np.ndarray]] = None,
+    ) -> None:
         self.space = SpinHilbertSpace(spins)
         self.bonds = tuple(bonds)
         self._validate_bonds()
+        self.coordinates = None
+        if coordinates is not None:
+            xyz = np.asarray(coordinates, dtype=float)
+            if xyz.shape != (self.n_sites, 3) or not np.isfinite(xyz).all():
+                raise ValueError("coordinates must contain one finite Cartesian triple per site (angstrom).")
+            self.coordinates = tuple(tuple(map(float, row)) for row in xyz)
 
         self._hamiltonian_cache: Optional[np.ndarray] = None
         self._gs_cache: Dict[Tuple[bool, float, float], GroundStateManifold] = {}
         self._pair_gen_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
         self._sz_groups_cache: Optional[Tuple[Tuple[float, np.ndarray], ...]] = None
-        self._local_projector_cache: Dict[Tuple[int, int, float, Tuple[float, float, float], float], np.ndarray] = {}
-        self._local_bond_h_cache: Dict[Tuple[int, int, float, Tuple[float, float, float]], np.ndarray] = {}
+        self._local_projector_cache: Dict[Tuple[Bond, float], np.ndarray] = {}
+        self._local_bond_h_cache: Dict[Bond, np.ndarray] = {}
 
     @property
     def n_sites(self) -> int:
@@ -386,6 +410,15 @@ class SpinSystem:
     def total_dim(self) -> int:
         return self.space.total_dim
 
+    def bond_vector(self, bond: Bond) -> np.ndarray:
+        """Oriented displacement r_j - r_i, in angstrom."""
+        if self.coordinates is None:
+            raise ValueError("Site coordinates are required for bond geometry.")
+        return np.subtract(self.coordinates[bond.j], self.coordinates[bond.i])
+
+    def bond_length(self, bond: Bond) -> float:
+        return float(np.linalg.norm(self.bond_vector(bond)))
+
     def _validate_bonds(self) -> None:
         seen = set()
         for b in self.bonds:
@@ -395,16 +428,41 @@ class SpinSystem:
                 raise ValueError(f"Duplicate ordered bond {(b.i, b.j)}.")
             seen.add((b.i, b.j))
 
-    def commutes_with_total_sz(self, tol: float = 1e-12) -> bool:
-        """
-        Heuristic exact condition for this model:
-        Heisenberg always conserves S^z_tot; DMI conserves it only when D_x=D_y=0
-        on every bond.
-        """
-        for b in self.bonds:
-            if abs(b.D[0]) > tol or abs(b.D[1]) > tol:
+    def _bonds_conserve_sz(self, bonds: Sequence[Bond], tol: float = 0.0) -> bool:
+        # Oppositely ordered entries contribute opposite cross products.
+        transverse = {
+            (b.i, b.j): b.D[:2] for b in bonds
+            if (b.D[0] or b.D[1]) and self.spins[b.i] and self.spins[b.j]
+        }
+        # A symmetric exchange tensor is axial iff xx=yy and xy=xz=yz=0.
+        tensors = {}
+        for b in bonds:
+            if b.gamma != ZERO_TENSOR and self.spins[b.i] and self.spins[b.j]:
+                pair = tuple(sorted((b.i, b.j)))
+                tensors[pair] = tensors.get(pair, 0.) + np.asarray(b.gamma)
+        for tensor in tensors.values():
+            if max(abs(tensor[0, 0] - tensor[1, 1]), abs(tensor[0, 1]),
+                   abs(tensor[0, 2]), abs(tensor[1, 2])) > tol:
+                return False
+        for (i, j), (dx, dy) in transverse.items():
+            reverse_x, reverse_y = transverse.get((j, i), (0.0, 0.0))
+            if abs(dx - reverse_x) > tol or abs(dy - reverse_y) > tol:
                 return False
         return True
+
+    def commutes_with_total_sz(self, tol: float = 0.0) -> bool:
+        """Check axial symmetry of the net exchange on each pair. Solvers use the exact default."""
+        if not np.isfinite(tol) or tol < 0:
+            raise ValueError("tol must be finite and non-negative.")
+        return self._bonds_conserve_sz(self.bonds, tol)
+
+    def _use_ms_blocks(self, requested: Optional[bool], bonds: Sequence[Bond]) -> bool:
+        if requested is not None and not requested:
+            return False
+        conserved = self._bonds_conserve_sz(bonds)
+        if requested and not conserved:
+            raise ValueError("H does not commute with total Sz. Use full-space diagonalization.")
+        return conserved
 
     def _pair_generators(self, i: int, j: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """
@@ -432,9 +490,9 @@ class SpinSystem:
     def local_bond_hamiltonian(self, bond: Bond) -> np.ndarray:
         """
         Two-site Hamiltonian h_ij acting only on H_i ⊗ H_j:
-            J S_i·S_j + D·(S_i × S_j)
+            J S_i·S_j + D·(S_i × S_j) + S_i^T gamma S_j
         """
-        key = (bond.i, bond.j, float(bond.J), tuple(map(float, bond.D)))
+        key = bond
         if key in self._local_bond_h_cache:
             return self._local_bond_h_cache[key]
 
@@ -444,6 +502,13 @@ class SpinSystem:
         if Dx or Dy or Dz:
             Hloc += Dx * gx + Dy * gy + Dz * gz
 
+        if bond.gamma != ZERO_TENSOR:
+            left = self.space.local_spin_matrices(bond.i)[1:]
+            right = self.space.local_spin_matrices(bond.j)[1:]
+            for a, row in enumerate(bond.gamma):
+                for b, coefficient in enumerate(row):
+                    if coefficient:
+                        Hloc += coefficient * np.kron(left[a], right[b])
         self._local_bond_h_cache[key] = Hloc
         return Hloc
 
@@ -451,7 +516,7 @@ class SpinSystem:
         """Pure Heisenberg exchange is real symmetric; any DMI term is complex."""
         bonds = self.bonds if bonds is None else bonds
         for bond in bonds:
-            if bond.D[0] or bond.D[1] or bond.D[2]:
+            if any(bond.D) or bond.gamma != ZERO_TENSOR:
                 return np.dtype(np.complex128)
         return np.dtype(np.float64)
 
@@ -480,25 +545,22 @@ class SpinSystem:
         if not np.all(np.isfinite(H)):
             raise ValueError("H must contain only finite values.")
         ms_diag = self.space.total_sz_diagonal()
-        dimension = self.total_dim
-        # Small matrices keep the original product. Large ones stream the same
-        # Frobenius norm in row chunks so the check does not allocate another copy of H.
-        if dimension <= 384:
-            commutator = H * (ms_diag[None, :] - ms_diag[:, None])
-            commutator_norm = np.linalg.norm(commutator, ord="fro")
-        else:
-            commutator_sq = 0.0
-            chunk = 64
-            for start in range(0, dimension, chunk):
-                stop = min(dimension, start + chunk)
-                delta = ms_diag[None, :] - ms_diag[start:stop, None]
-                block = H[start:stop]
-                commutator_sq += np.sum(np.abs(block) ** 2 * (delta ** 2))
-            commutator_norm = float(np.sqrt(commutator_sq))
-        scale = max(
-            np.linalg.norm(H, ord="fro") * np.linalg.norm(ms_diag),
-            1.0,
-        )
+        # Normalize before squaring so the test is independent of energy units,
+        # including when the supplied matrix has extremely small entries.
+        magnitude = max(H.real.max(), -H.real.min(), H.imag.max(), -H.imag.min())
+        if magnitude == 0:
+            return
+        h_norm_sq = 0.0
+        commutator_sq = 0.0
+        for start in range(0, self.total_dim, 64):
+            stop = min(start + 64, self.total_dim)
+            block = H[start:stop]
+            weights = (block.real / magnitude) ** 2 + (block.imag / magnitude) ** 2
+            delta_ms = ms_diag[None, :] - ms_diag[start:stop, None]
+            h_norm_sq += np.sum(weights)
+            commutator_sq += np.sum(weights * delta_ms ** 2)
+        commutator_norm = np.sqrt(commutator_sq)
+        scale = np.sqrt(h_norm_sq) * np.linalg.norm(ms_diag)
         if commutator_norm > tol * scale:
             raise ValueError(
                 "Cannot restrict to a fixed Ms sector because H does not commute "
@@ -519,8 +581,8 @@ class SpinSystem:
     def restrict_to_ms(self, H: np.ndarray, ms_target: float, tol: float = 1e-12) -> Tuple[np.ndarray, np.ndarray]:
         """Return a conserved Ms block and its product-basis indices.
 
-        Non-conserving Hamiltonians are rejected. An unavailable Ms returns an
-        empty block, allowing callers to decide how to handle absent sectors.
+        For the supplied matrix, tol bounds the relative Frobenius norm
+        of the commutator. An unavailable Ms returns an empty block.
         """
         tol = _validate_tolerance(tol, "tol")
         ms_target = float(ms_target)
@@ -556,10 +618,7 @@ class SpinSystem:
         """
         eig_tol = _validate_tolerance(eig_tol, "eig_tol")
         ms_tol = _validate_tolerance(ms_tol, "ms_tol")
-        if use_ms_blocks is None:
-            use_ms_blocks = self.commutes_with_total_sz()
-        else:
-            use_ms_blocks = bool(use_ms_blocks)
+        use_ms_blocks = self._use_ms_blocks(use_ms_blocks, self.bonds)
         cache_key = (use_ms_blocks, float(eig_tol), float(ms_tol))
         cached = self._gs_cache.get(cache_key)
         if cached is None:
@@ -567,7 +626,6 @@ class SpinSystem:
                 self.hamiltonian(),
                 use_ms_blocks=use_ms_blocks,
                 eig_tol=eig_tol,
-                ms_tol=ms_tol,
             )
             self._gs_cache[cache_key] = cached
         # Return a copy so a caller can rescale or reorder the vectors without
@@ -584,13 +642,8 @@ class SpinSystem:
         *,
         use_ms_blocks: bool,
         eig_tol: float,
-        ms_tol: float,
     ) -> GroundStateManifold:
         if use_ms_blocks:
-            # The bond list already decides Sz conservation. The dense commutator
-            # runs only when transverse DMI is present and might still be negligible.
-            if not self.commutes_with_total_sz(tol=10 * ms_tol):
-                self._validate_ms_conservation(H, 10 * ms_tol)
             blocks = [
                 (idx, H[np.ix_(idx, idx)])
                 for _, idx in self._sz_groups()
@@ -696,7 +749,7 @@ class SpinSystem:
         parameter sets the eigenvalue tolerance.
         """
         eig_tol = _validate_tolerance(eig_tol, "eig_tol")
-        key = (bond.i, bond.j, float(bond.J), tuple(map(float, bond.D)), eig_tol)
+        key = (bond, eig_tol)
         if key in self._local_projector_cache:
             return self._local_projector_cache[key]
 
@@ -746,6 +799,8 @@ class SpinSystem:
         use_ms_blocks: Optional[bool] = None,
         eig_tol: float = 1e-10,
         ms_tol: float = 1e-12,
+        *,
+        heisenberg_only: bool = False,
     ) -> FrustrationResult:
         """
         Energy-normalized frustration:
@@ -754,13 +809,15 @@ class SpinSystem:
         Here E_min and E_max are obtained by summing the minimum and maximum
         eigenvalues of each local bond Hamiltonian h_ij. The per-bond values are
         defined analogously from the bond-resolved expectation values.
+        heisenberg_only evaluates the isotropic J terms in the complete
+        ground manifold, using their own spectral widths and local minima.
         """
         gs = self.ground_state_manifold(
             use_ms_blocks=use_ms_blocks,
             eig_tol=eig_tol,
             ms_tol=ms_tol,
         )
-        return self._energy_frustration_from_ground_state(gs, eig_tol)
+        return self._energy_frustration_from_ground_state(gs, eig_tol, heisenberg_only=heisenberg_only)
 
     def energy_lower_bound_gap(
         self,
@@ -904,8 +961,8 @@ class SpinSystem:
         bond_index, _ = self._resolve_bond_reference(bond)
         new_bonds = list(self.bonds)
         target = new_bonds[bond_index]
-        new_bonds[bond_index] = Bond(i=target.i, j=target.j, J=float(J), D=target.D)
-        return SpinSystem(spins=self.spins, bonds=new_bonds)
+        new_bonds[bond_index] = replace(target, J=float(J))
+        return SpinSystem(spins=self.spins, bonds=new_bonds, coordinates=self.coordinates)
 
     def scan_bond_coupling(
         self,
@@ -967,24 +1024,13 @@ class SpinSystem:
     def _local_parameter_parts(self, bond: Bond, scan_param: str) -> Tuple[Optional[np.ndarray], np.ndarray]:
         """Split h_ij into a piece independent of ``scan_param`` and its generator."""
         dot, gx, gy, gz = self._pair_generators(bond.i, bond.j)
-        Dx, Dy, Dz = bond.D
         if scan_param == "J":
-            fixed = (Dx * gx + Dy * gy + Dz * gz) if (Dx or Dy or Dz) else None
-            return fixed, dot
-        if scan_param == "Dx":
-            fixed = bond.J * dot
-            if Dy or Dz:
-                fixed = fixed + (Dy * gy + Dz * gz)
-            return fixed, gx
-        if scan_param == "Dy":
-            fixed = bond.J * dot
-            if Dx or Dz:
-                fixed = fixed + (Dx * gx + Dz * gz)
-            return fixed, gy
-        fixed = bond.J * dot
-        if Dx or Dy:
-            fixed = fixed + (Dx * gx + Dy * gy)
-        return fixed, gz
+            fixed_bond = replace(bond, J=0.)
+            return self.local_bond_hamiltonian(fixed_bond), dot
+        axis = {"Dx": 0, "Dy": 1, "Dz": 2}[scan_param]
+        dmi = list(bond.D)
+        dmi[axis] = 0.
+        return self.local_bond_hamiltonian(replace(bond, D=dmi)), (gx, gy, gz)[axis]
 
     def _match_operator_dtype(self, operator: np.ndarray, dtype: np.dtype) -> np.ndarray:
         if dtype == np.float64 and np.iscomplexobj(operator):
@@ -1042,11 +1088,11 @@ class SpinSystem:
                 updated.append(bond)
                 continue
             if scan_param == "J":
-                updated.append(Bond(i=bond.i, j=bond.j, J=float(value), D=bond.D))
+                updated.append(replace(bond, J=float(value)))
             else:
                 dvec = list(bond.D)
                 dvec[component] = float(value)
-                updated.append(Bond(i=bond.i, j=bond.j, J=bond.J, D=tuple(dvec)))
+                updated.append(replace(bond, D=tuple(dvec)))
         return tuple(updated)
 
     def _frustration_for_bonds(
@@ -1093,6 +1139,8 @@ class SpinSystem:
         gs: GroundStateManifold,
         eig_tol: float,
         bonds: Optional[Sequence[Bond]] = None,
+        *,
+        heisenberg_only: bool = False,
     ) -> FrustrationResult:
         if bonds is None:
             bonds = self.bonds
@@ -1100,7 +1148,10 @@ class SpinSystem:
         emin_total = 0.0
         emax_total = 0.0
 
+        component_energy = 0.0
         for bond in bonds:
+            if heisenberg_only:
+                bond = Bond(bond.i, bond.j, bond.J)
             hloc = self.local_bond_hamiltonian(bond)
             evals = np.linalg.eigvalsh(hloc)
             emin = float(np.real_if_close(evals[0]))
@@ -1112,6 +1163,7 @@ class SpinSystem:
             for psi in gs.vectors:
                 e_avg += self.bond_energy_expectation_in_state(psi, bond)
             e_avg /= gs.degeneracy
+            component_energy += e_avg
 
             denom = emax - emin
             if abs(denom) < eig_tol:
@@ -1122,11 +1174,12 @@ class SpinSystem:
         total = float(sum(per_bond.values()))
         average = total / len(bonds) if bonds else 0.0
 
+        energy_penalty = (component_energy if heisenberg_only else gs.energy) - emin_total
         denom_global = emax_total - emin_total
         if abs(denom_global) < eig_tol:
             global_metric = 0.0
         else:
-            global_metric = (gs.energy - emin_total) / denom_global
+            global_metric = energy_penalty / denom_global
 
         return FrustrationResult(
             ground_energy=gs.energy,
@@ -1136,6 +1189,7 @@ class SpinSystem:
             total=total,
             global_metric=float(global_metric),
             definition="energy",
+            energy_penalty=float(energy_penalty),
         )
 
     def _scan_varied_bonds(
@@ -1163,15 +1217,8 @@ class SpinSystem:
 
         # Dx and Dy move amplitude between Sz sectors, so that family of
         # Hamiltonians is not block diagonal even when the starting point is.
-        parameter_keeps_sectors = scan_param in {"J", "Dz"}
-        if use_ms_blocks is None:
-            use_blocks = parameter_keeps_sectors and self.commutes_with_total_sz()
-        else:
-            use_blocks = bool(use_ms_blocks)
         block_workspace = (
-            use_blocks
-            and parameter_keeps_sectors
-            and self.commutes_with_total_sz(tol=10 * ms_tol)
+            scan_param in {"J", "Dz"} and self._use_ms_blocks(use_ms_blocks, self.bonds)
         )
 
         fixed, generator = self._shifted_hamiltonians(bond_indices, scan_param)
@@ -1200,6 +1247,7 @@ class SpinSystem:
         }
 
         for k, value in enumerate(scan_values):
+            point_bonds = self._bonds_at_parameter(bond_indices, scan_param, float(value))
             if block_workspace:
                 blocks = []
                 for (idx, fixed_block), gen_block, work in zip(block_fixed, block_gen, block_work):
@@ -1212,11 +1260,9 @@ class SpinSystem:
                 np.add(fixed, dense_work, out=dense_work)
                 gs = self._ground_state_from_hamiltonian(
                     dense_work,
-                    use_ms_blocks=use_blocks,
+                    use_ms_blocks=self._use_ms_blocks(use_ms_blocks, point_bonds),
                     eig_tol=eig_tol,
-                    ms_tol=ms_tol,
                 )
-            point_bonds = self._bonds_at_parameter(bond_indices, scan_param, float(value))
             result = self._frustration_for_bonds(point_bonds, gs, definition, eig_tol)
             energies[k] = result.ground_energy
             degeneracies[k] = result.degeneracy
@@ -1251,8 +1297,8 @@ class SpinSystem:
         use_ms_blocks: Optional[bool] = None,
         eig_tol: float = 1e-10,
         ms_tol: float = 1e-12,
-        ax=None,
-    ):
+        ax: Optional[Axes] = None,
+    ) -> Tuple[Figure, Axes, CouplingScanResult]:
         """
         Plot the frustration as a function of the coupling J on a selected bond.
 
@@ -1339,10 +1385,13 @@ class SpinSystem:
         J: Sequence[float],
         D: Optional[Sequence[Sequence[float]]] = None,
         periodic: bool = True,
+        *,
+        coordinates: Optional[Union[Sequence[Sequence[float]], np.ndarray]] = None,
     ) -> "SpinSystem":
         """
         Convenience constructor matching the old notebook's nearest-neighbor ring
-        convention.
+        convention. A periodic two-site ring includes both oriented links.
+        Use periodic=False with one coupling for a molecular dimer.
         """
         n = len(spins)
         if n == 0:
@@ -1367,7 +1416,7 @@ class SpinSystem:
         for i in range(last):
             j = (i + 1) % n
             bonds.append(Bond(i=i, j=j, J=float(J[i]), D=tuple(float(x) for x in D[i])))
-        return cls(spins=spins, bonds=bonds)
+        return cls(spins=spins, bonds=bonds, coordinates=coordinates)
     
     
 

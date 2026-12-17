@@ -60,7 +60,7 @@ def resolve_k_b(k_B: Optional[float], *, energy_unit: str = DEFAULT_K_B_UNIT) ->
     return float(K_B_BY_ENERGY_UNIT[unit_key])
 
 
-def _apply_publication_style(ax, *, major_labelsize: int = 16) -> None:
+def _apply_publication_style(ax: plt.Axes, *, major_labelsize: int = 16) -> None:
     """Apply a clean black-on-white style suitable for publication plots."""
     bg = "white"
     fig = ax.figure
@@ -98,30 +98,30 @@ def _apply_publication_style(ax, *, major_labelsize: int = 16) -> None:
 
 
 def plot_coupling_scan(
-    scan=None,
+    scan: Optional[CouplingScanResult] = None,
     *,
-    system=None,
-    bond=None,
-    j_values=None,
-    scan_values=None,
-    scan_param="J",
-    x_mode="raw",
-    reference_bond=None,
-    show_reference_bond_only=False,
-    reference_J=None,
-    reference_D=None,
-    frustration_definition=None,
-    compare_with=None,
-    mode="per_bond",
-    xlabel=None,
-    ylabel=None,
-    title=None,
-    savepath=None,
-    show=True,
-    use_ms_blocks=None,
-    eig_tol=1e-10,
-    ms_tol=1e-12,
-):
+    system: Optional[SpinSystem] = None,
+    bond: Optional[Union[int, Tuple[int, int], Bond]] = None,
+    j_values: Optional[Sequence[float]] = None,
+    scan_values: Optional[Sequence[float]] = None,
+    scan_param: str = "J",
+    x_mode: str = "raw",
+    reference_bond: Optional[Union[int, Tuple[int, int], Bond]] = None,
+    show_reference_bond_only: bool = False,
+    reference_J: Optional[float] = None,
+    reference_D: Optional[float] = None,
+    frustration_definition: Optional[str] = None,
+    compare_with: Optional[str] = None,
+    mode: str = "per_bond",
+    xlabel: Optional[str] = None,
+    ylabel: Optional[str] = None,
+    title: Optional[str] = None,
+    savepath: Optional[str] = None,
+    show: bool = True,
+    use_ms_blocks: Optional[bool] = None,
+    eig_tol: float = 1e-10,
+    ms_tol: float = 1e-12,
+) -> Tuple[plt.Figure, plt.Axes]:
     """
     Plot a coupling scan for one frustration definition, or compare two definitions.
 
@@ -155,7 +155,7 @@ def plot_coupling_scan(
         If True, restrict per-bond plotting to the selected ``reference_bond``.
         This applies to modes that include per-bond curves.
     """
-    def _make_scan(definition):
+    def _make_scan(definition: str) -> CouplingScanResult:
         if scan is not None:
             if definition != scan.definition:
                 values_in = scan_values if scan_values is not None else j_values
@@ -301,7 +301,7 @@ def plot_coupling_scan(
         "energy": {"color": "#d62728", "marker": "^", "linestyle": "--"},
     }
 
-    def _plot_single(scan_obj, linestyle=None, alpha=1.0):
+    def _plot_single(scan_obj: CouplingScanResult, linestyle: Optional[str] = None, alpha: float = 1.0) -> None:
         nonlocal ylabel
         style = definition_styles.get(
             scan_obj.definition,
@@ -311,7 +311,7 @@ def plot_coupling_scan(
         color_shift = 0 if scan_obj.definition == "projector" else (len(colors) // 2)
         method_tag = f" ({scan_obj.definition}-based)" if secondary is not None else ""
 
-        def _per_bond_items():
+        def _per_bond_items() -> List[Tuple[Tuple[int, int], np.ndarray]]:
             if not show_reference_bond_only:
                 return list(scan_obj.per_bond.items())
             if reference_key not in scan_obj.per_bond:
@@ -522,7 +522,13 @@ def plot_coupling_scan(
     return fig, ax
 
 
-def _resolve_reference_coupling_for_bond_pop(system, varied_bond, reference_bond=None, reference_J=None, tol=1e-12):
+def _resolve_reference_coupling_for_bond_pop(
+    system: SpinSystem,
+    varied_bond: Union[int, Tuple[int, int], Bond],
+    reference_bond: Optional[Union[int, Tuple[int, int], Bond]] = None,
+    reference_J: Optional[float] = None,
+    tol: float = 1e-12,
+) -> float:
     """
     Determine the reference coupling J used to plot the ratio J'/J.
 
@@ -567,15 +573,15 @@ def _resolve_reference_coupling_for_bond_pop(system, varied_bond, reference_bond
 
 
 def _resolve_scan_reference_value(
-    system,
+    system: SpinSystem,
     *,
-    varied_bond,
-    scan_param,
-    reference_bond=None,
-    reference_J=None,
-    reference_D=None,
-    tol=1e-12,
-):
+    varied_bond: Union[int, Tuple[int, int], Bond],
+    scan_param: str,
+    reference_bond: Optional[Union[int, Tuple[int, int], Bond]] = None,
+    reference_J: Optional[float] = None,
+    reference_D: Optional[float] = None,
+    tol: float = 1e-12,
+) -> float:
     """
     Resolve the denominator used for ratio x-axis in scans.
 
@@ -634,7 +640,9 @@ def _resolve_scan_reference_value(
     return unique[0]
 
 
-def _resolve_scan_bond_indices(system, bonds):
+def _resolve_scan_bond_indices(
+    system: SpinSystem, bonds: Optional[Sequence[Union[int, Tuple[int, int], Bond]]],
+) -> List[int]:
     """
     Normalize a bond selection into a list of bond indices in ``system.bonds``.
     """
@@ -649,7 +657,9 @@ def _resolve_scan_bond_indices(system, bonds):
     return out
 
 
-def _equilateral_triangle_scan_indices(system, anchor_bond):
+def _equilateral_triangle_scan_indices(
+    system: SpinSystem, anchor_bond: Union[int, Tuple[int, int], Bond],
+) -> List[int]:
     """
     Infer the 3 undirected edges of the unique triangle containing ``anchor_bond``.
 
@@ -701,25 +711,25 @@ def _equilateral_triangle_scan_indices(system, anchor_bond):
 
 def plot_frustration_vs_d_over_j(
     *,
-    system,
-    d_values,
-    anchor_bond,
-    vary_bonds=None,
-    d_component="z",
-    symmetry_constraint=None,
-    reference_bond=None,
-    reference_J=None,
-    frustration_definition="projector",
-    mode="scanned_and_global",
-    xlabel=None,
-    ylabel=None,
-    title=None,
-    savepath=None,
-    show=True,
-    use_ms_blocks=None,
-    eig_tol=1e-10,
-    ms_tol=1e-12,
-):
+    system: SpinSystem,
+    d_values: Sequence[float],
+    anchor_bond: Union[int, Tuple[int, int], Bond],
+    vary_bonds: Optional[Sequence[Union[int, Tuple[int, int], Bond]]] = None,
+    d_component: str = "z",
+    symmetry_constraint: Optional[str] = None,
+    reference_bond: Optional[Union[int, Tuple[int, int], Bond]] = None,
+    reference_J: Optional[float] = None,
+    frustration_definition: str = "projector",
+    mode: str = "scanned_and_global",
+    xlabel: Optional[str] = None,
+    ylabel: Optional[str] = None,
+    title: Optional[str] = None,
+    savepath: Optional[str] = None,
+    show: bool = True,
+    use_ms_blocks: Optional[bool] = None,
+    eig_tol: float = 1e-10,
+    ms_tol: float = 1e-12,
+) -> Tuple[plt.Figure, plt.Axes, Dict[str, Any]]:
     """
     Plot frustration versus D/J while varying one or several DMI bond components.
 
@@ -744,9 +754,11 @@ def plot_frustration_vs_d_over_j(
     if comp not in {"x", "y", "z"}:
         raise ValueError("d_component must be one of: 'x', 'y', 'z'.")
 
-    d_values = np.asarray(d_values, dtype=float)
+    d_values = np.array(d_values, dtype=float, copy=True)
     if d_values.ndim != 1 or d_values.size == 0:
         raise ValueError("d_values must be a non-empty 1D sequence.")
+    if not np.all(np.isfinite(d_values)):
+        raise ValueError("d_values must contain only finite values.")
 
     anchor_index, anchor_obj = system._resolve_bond_reference(anchor_bond)
     if vary_bonds is None:
@@ -779,7 +791,6 @@ def plot_frustration_vs_d_over_j(
         ms_tol=ms_tol,
     )
     # The plotted coordinate is D/J; the diagonalization above uses the raw D values.
-    scan_like.j_values = ratios
 
     if xlabel is None:
         comp_tex = {"x": "D^x", "y": "D^y", "z": "D^z"}[comp]
@@ -799,7 +810,8 @@ def plot_frustration_vs_d_over_j(
         scan=scan_like,
         system=system,
         mode=mode,
-        x_mode="raw",
+        x_mode="ratio",
+        reference_D=j_ref,
         xlabel=xlabel,
         ylabel=ylabel,
         title=title,
@@ -818,7 +830,9 @@ def plot_frustration_vs_d_over_j(
     }
 
 
-def _resolve_selected_bond_keys(system, bonds):
+def _resolve_selected_bond_keys(
+    system: SpinSystem, bonds: Optional[Sequence[Union[int, Tuple[int, int], Bond]]],
+) -> List[Tuple[int, int]]:
     """
     Normalize a bond selection into a list of ordered bond keys ``(i, j)``.
     """
@@ -836,16 +850,16 @@ def _resolve_selected_bond_keys(system, bonds):
 
 def compute_bond_population_scan(
     *,
-    system,
-    varied_bond,
-    j_values,
-    selected_bonds=None,
-    reference_bond=None,
-    reference_J=None,
-    use_ms_blocks=None,
-    eig_tol=1e-10,
-    ms_tol=1e-12,
-):
+    system: SpinSystem,
+    varied_bond: Union[int, Tuple[int, int], Bond],
+    j_values: Sequence[float],
+    selected_bonds: Optional[Sequence[Union[int, Tuple[int, int], Bond]]] = None,
+    reference_bond: Optional[Union[int, Tuple[int, int], Bond]] = None,
+    reference_J: Optional[float] = None,
+    use_ms_blocks: Optional[bool] = None,
+    eig_tol: float = 1e-10,
+    ms_tol: float = 1e-12,
+) -> Tuple[np.ndarray, Dict[Tuple[int, int], np.ndarray], CouplingScanResult, float]:
     """
     Compute projector-based bond populations for a scan where one bond is varied.
 
@@ -896,21 +910,21 @@ def compute_bond_population_scan(
 
 def plot_bond_population_scan(
     *,
-    system,
-    varied_bond,
-    j_values,
-    selected_bonds=None,
-    reference_bond=None,
-    reference_J=None,
-    xlabel=None,
-    ylabel="Bond population",
-    title=None,
-    savepath=None,
-    show=True,
-    use_ms_blocks=None,
-    eig_tol=1e-10,
-    ms_tol=1e-12,
-):
+    system: SpinSystem,
+    varied_bond: Union[int, Tuple[int, int], Bond],
+    j_values: Sequence[float],
+    selected_bonds: Optional[Sequence[Union[int, Tuple[int, int], Bond]]] = None,
+    reference_bond: Optional[Union[int, Tuple[int, int], Bond]] = None,
+    reference_J: Optional[float] = None,
+    xlabel: Optional[str] = None,
+    ylabel: str = "Bond population",
+    title: Optional[str] = None,
+    savepath: Optional[str] = None,
+    show: bool = True,
+    use_ms_blocks: Optional[bool] = None,
+    eig_tol: float = 1e-10,
+    ms_tol: float = 1e-12,
+) -> Tuple[plt.Figure, plt.Axes, Dict[str, Any]]:
     """
     Plot the projector-based population of selected bonds versus the ratio J'/J.
 
@@ -1058,7 +1072,7 @@ def infer_kahn_ms_target(
     """
     eig_tol = _validate_tolerance(eig_tol, "eig_tol")
     ms_tol = _validate_tolerance(ms_tol, "ms_tol")
-    if not system.commutes_with_total_sz(tol=10 * ms_tol):
+    if not system.commutes_with_total_sz():
         raise ValueError(
             "Cannot infer a Kahn Ms sector because this Hamiltonian does not "
             "conserve total S^z. Use a model with conserved S^z or pass an "
@@ -1093,7 +1107,7 @@ def _kahn_populations_in_sector(
     g_factor: float,
     k_B_value: float,
     eig_tol: float,
-) -> Tuple[Dict[int, float], float]:
+) -> Tuple[Dict[int, float], float, np.ndarray, np.ndarray]:
     """Equal-weight or canonical populations inside one already diagonalized Ms sector."""
     evals, evecs = eigensystem
     evals = np.asarray(np.real_if_close(evals), dtype=float)
@@ -1125,7 +1139,7 @@ def _kahn_populations_in_sector(
     for site in selected_sites:
         local_ms = system.spins[site] - basis_indices[site]
         populations[site] = float(g_factor * np.dot(local_ms, basis_probabilities))
-    return populations, E0
+    return populations, E0, state_idx, weights
 
 
 def kahn_spin_populations(
@@ -1139,7 +1153,9 @@ def kahn_spin_populations(
     k_B_unit: str = DEFAULT_K_B_UNIT,
     eig_tol: float = 1e-10,
     ms_tol: float = 1e-12,
-) -> Tuple[Dict[int, float], float, float]:
+    return_ensemble: bool = False,
+) -> Union[Tuple[Dict[int, float], float, float],
+           Tuple[Dict[int, float], float, float, np.ndarray, np.ndarray]]:
     """
     Kahn-style local spin populations P_i = g <S_i^z>.
 
@@ -1157,6 +1173,9 @@ def kahn_spin_populations(
         The Ms sector actually used.
     sector_ground_energy : float
         Lowest energy in that sector.
+    energies, weights : np.ndarray, optional
+        With return_ensemble=True, also return every eigenenergy in ascending
+        order in the selected sector and its normalized statistical weight.
     """
     eig_tol = _validate_tolerance(eig_tol, "eig_tol")
     ms_tol = _validate_tolerance(ms_tol, "ms_tol")
@@ -1168,7 +1187,7 @@ def kahn_spin_populations(
         raise ValueError("g_factor must be finite.")
     k_B_value = resolve_k_b(k_B, energy_unit=k_B_unit)
 
-    if not system.commutes_with_total_sz(tol=10 * ms_tol):
+    if not system.commutes_with_total_sz():
         raise ValueError(
             "Kahn spin populations require a conserved total S^z in this helper."
         )
@@ -1189,9 +1208,10 @@ def kahn_spin_populations(
     idx = np.flatnonzero(np.abs(ms_diag - ms_target) < 10 * ms_tol)
     if idx.size == 0:
         raise ValueError(f"Ms sector {ms_target:g} is absent from this system.")
-    populations, E0 = _kahn_populations_in_sector(
+    eigensystem = np.linalg.eigh(H[np.ix_(idx, idx)])
+    populations, E0, state_idx, weights = _kahn_populations_in_sector(
         system,
-        np.linalg.eigh(H[np.ix_(idx, idx)]),
+        eigensystem,
         idx,
         selected_sites=selected_sites,
         temperature=temperature,
@@ -1199,6 +1219,11 @@ def kahn_spin_populations(
         k_B_value=k_B_value,
         eig_tol=eig_tol,
     )
+    if return_ensemble:
+        energies = eigensystem[0]
+        all_weights = np.zeros_like(energies)
+        all_weights[state_idx] = weights
+        return populations, ms_target, E0, energies, all_weights
     return populations, ms_target, E0
 
 
@@ -1299,7 +1324,7 @@ def scan_kahn_spin_populations(
         raise ValueError("g_factor must be finite.")
     eig_tol = _validate_tolerance(eig_tol, "eig_tol")
     ms_tol = _validate_tolerance(ms_tol, "ms_tol")
-    if not system.commutes_with_total_sz(tol=10 * ms_tol):
+    if not system.commutes_with_total_sz():
         raise ValueError(
             "Kahn spin populations require a conserved total S^z in this helper."
         )
@@ -1349,7 +1374,7 @@ def scan_kahn_spin_populations(
             )
         else:
             used_ms, idx, block = chosen
-        pops, E0_sector = _kahn_populations_in_sector(
+        pops, E0_sector, _, _ = _kahn_populations_in_sector(
             system,
             np.linalg.eigh(block),
             idx,
@@ -1399,7 +1424,7 @@ def plot_kahn_spin_population_scan(
     show: bool = True,
     eig_tol: float = 1e-10,
     ms_tol: float = 1e-12,
-):
+) -> Tuple[plt.Figure, plt.Axes]:
     """
     Plot Kahn-style site spin populations P_i = g <S_i^z> versus p = J'/J.
     """
@@ -1765,12 +1790,7 @@ def diagonalize_system(
     Return the full eigensystem as (energies, row-wise eigenvectors).
     """
     H = system.hamiltonian()
-    if use_ms_blocks is None:
-        use_ms_blocks = system.commutes_with_total_sz()
-
-    if use_ms_blocks:
-        if not system.commutes_with_total_sz(tol=10 * ms_tol):
-            system._validate_ms_conservation(H, 10 * ms_tol)
+    if system._use_ms_blocks(use_ms_blocks, system.bonds):
         ms_diag = system.space.total_sz_diagonal()
         unique_ms = np.unique(np.rint(2.0 * ms_diag).astype(int)) / 2.0
         energies = np.empty(system.total_dim, dtype=float)

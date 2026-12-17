@@ -6,35 +6,71 @@ import argparse
 import csv
 import json
 import math
+import os
 import sys
 from fractions import Fraction
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 if TYPE_CHECKING:
     from spin_frustration_updated import CouplingScanResult, SpinSystem
 
 
-BANNER = r"""
+SPIN_PORTRAIT = r"""
         /\           /\
        /# \........./ #\
       /##::.       .::##\
-     |::   .-.   .-.   ::|    Spin Playground
-     |::  ( @ ) ( @ )  ::|    Exact diagonalization for quantum spins
-   --\::.      v      .::/--  Created by Jie LUO
-    --\..     'w'     ../--   Spin
+     |::   .-.   .-.   ::|
+     |::  ( @ ) ( @ )  ::|
+   --\::.      v      .::/--
+    --\..     'w'     ../--
        /`--.._____..--' \__
       /    .:::::::.      `\
      (___(____)____(____)___)
       \____________________/
 """.strip("\n")
 
+TEAL = "1;38;5;31"
+GOLD = "1;38;5;130"
+PURPLE = "38;5;97"
+GRAY = "38;5;245"
+GREEN = "1;38;5;29"
+ROSE = "38;5;131"
+
 DEFINITIONS = ("projector", "energy")
 DEFAULT_EIG_TOL = 1e-10
 SCAN_METRICS = ("ground_energy", "ground_degeneracy", "average", "total", "global_metric")
 
 
+def _colorize(text: str, style: str) -> str:
+    if text and sys.stdout.isatty() and os.getenv("TERM") != "dumb" and not os.getenv("NO_COLOR"):
+        return f"\x1b[{style}m{text}\x1b[0m"
+    return text
+
+
+def _banner() -> str:
+    portrait = SPIN_PORTRAIT.splitlines()
+    labels = (
+        "", "", "",
+        _colorize("Spin Playground", TEAL),
+        "Exact diagonalization for quantum spins",
+        _colorize("Created by Jie LUO", PURPLE),
+        _colorize("Spin", GOLD),
+    )
+    label_column = max(map(len, portrait)) + 3
+    lines = []
+    for line, label in zip_longest(portrait, labels, fillvalue=""):
+        before, eyes, after = line.partition("( @ ) ( @ )")
+        fur = ROSE if line == portrait[-1] else GRAY
+        art = _colorize(before, fur) + _colorize(eyes, GREEN) + _colorize(after, fur)
+        if label:
+            art += " " * (label_column - len(line)) + label
+        lines.append(art)
+    return "\n".join(lines)
+
+
 class SpinArgumentParser(argparse.ArgumentParser):
-    def _parse_optional(self, arg_string: str):
+    def _parse_optional(self, arg_string: str) -> tuple | list[tuple] | None:
         # argparse can mistake negative scientific notation for a flag.
         if arg_string.startswith("-"):
             try:
@@ -85,10 +121,10 @@ def _point_count(value: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = SpinArgumentParser(
         prog="python -m spin_playground",
-        description=BANNER + "\n\nThe default run is a spin-1/2 antiferromagnetic triangle with J=1.",
+        description=_banner() + "\n\nThe default run is a spin-1/2 antiferromagnetic triangle with J=1.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Examples\n"
+            _colorize("Examples", TEAL) + "\n"
             "  python -m spin_playground run --spins 1/2 1 1/2 --open-chain\n"
             "  python -m spin_playground scan --start -1 --stop 2 --csv\n"
             "  python -m spin_playground cat"
@@ -158,7 +194,7 @@ def _add_model_arguments(parser: argparse.ArgumentParser) -> None:
         help="one DMI vector for all bonds, or repeat once per bond in site order (default: 0 0 0)",
     )
     model.add_argument(
-        "--open-chain", action="store_true", help="omit the closing bond from the last site to site 0",
+        "--open-chain", action="store_true", help="omit the closing bond (use for a single-bond two-site dimer)",
     )
     model.add_argument(
         "--eig-tol", type=_positive_float, default=DEFAULT_EIG_TOL,
@@ -231,23 +267,26 @@ def _summary(system: SpinSystem, args: argparse.Namespace) -> dict[str, Any]:
 def _print_model_line(details: dict[str, Any], eig_tol: float) -> None:
     topology = "Open chain" if details["topology"] == "open_chain" else "Ring"
     spins = ", ".join(f"{spin:g}" for spin in details["spins"])
-    print(f"{topology} | spins [{spins}] | Hilbert dimension {details['hilbert_dimension']}")
+    print(_colorize(f"{topology} | spins [{spins}] | Hilbert dimension {details['hilbert_dimension']}", TEAL))
     print(f"Eigenvalue tolerance      {eig_tol:g}")
 
 
 def _print_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
     widths = [max(map(len, column)) for column in zip(headers, *rows)]
-    print("  ".join(header.rjust(width) for header, width in zip(headers, widths)))
+    heading = "  ".join(header.rjust(width) for header, width in zip(headers, widths))
+    print(_colorize(heading, PURPLE))
     print("  ".join("-" * width for width in widths))
     for row in rows:
         print("  ".join(value.rjust(width) for value, width in zip(row, widths)))
 
 
 def _print_summary(summary: dict[str, Any], eig_tol: float) -> None:
-    print(BANNER, end="\n\n")
+    print(_banner(), end="\n\n")
     _print_model_line(summary, eig_tol)
-    print(f"Ground-state energy       {summary['ground_energy']:.12g}")
-    print(f"Ground-state degeneracy   {summary['ground_degeneracy']}")
+    energy = _colorize(f"{summary['ground_energy']:.12g}", GOLD)
+    degeneracy = _colorize(str(summary["ground_degeneracy"]), GOLD)
+    print(f"Ground-state energy       {energy}")
+    print(f"Ground-state degeneracy   {degeneracy}")
 
     results = summary["frustration"]
     definitions = [name.capitalize() for name in results]
@@ -264,10 +303,10 @@ def _print_summary(summary: dict[str, Any], eig_tol: float) -> None:
                 f"{i} -> {j}", f"{bond['J']:.8g}", f"({dmi})",
                 *(f"{values[i, j]:.8g}" for values in per_bond),
             ))
-        print("\nBond frustration")
+        print("\n" + _colorize("Bond frustration", TEAL))
         _print_table(("Bond", "J", "D (x, y, z)", *definitions), rows)
 
-    print("\nSystem frustration")
+    print("\n" + _colorize("System frustration", TEAL))
     _print_table(
         ("Metric", *definitions),
         [
@@ -318,7 +357,7 @@ def _run_scan(system: SpinSystem, args: argparse.Namespace) -> None:
         }, indent=2, allow_nan=False))
     else:
         i, j = scan.scanned_bond
-        print("Spin Playground | Coupling scan\n")
+        print(_colorize("Spin Playground | Coupling scan", TEAL), end="\n\n")
         _print_model_line(_model_details(system, open_chain=args.open_chain), args.eig_tol)
         print(f"{scan.scan_param} on bond {i} -> {j} | {len(rows)} points | {scan.definition} frustration\n")
         _print_table(
@@ -335,7 +374,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         arguments.insert(0, "run")
     args = parser.parse_args(arguments)
     if args.command == "cat":
-        print(BANNER)
+        print(_banner())
         return 0
 
     try:

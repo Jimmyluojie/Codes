@@ -1,4 +1,10 @@
+from typing import Union
+
+import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.patches import Arc
+
+from spin_electric_field import ElectricExchange, HubbardExchange, angular_field
 
 from spin_frustration_main import (
     inspect_scan_point,
@@ -65,6 +71,56 @@ triangle_with_DM_half_spin = SpinSystem(
 # Useful execution shortcuts
 # ----------------------------
 
+def plot_triangle_field_frustration(
+    *, field: float = .4, length: float = 3., U: float = 4., t: float = .1, show: bool = True,
+) -> tuple[plt.Figure, plt.Axes]:
+    """Global energy frustration for an AF spin-1/2 triangle; theta is measured from 1→2."""
+    if not np.isfinite(length) or length <= 0:
+        raise ValueError("length must be positive and finite (angstrom).")
+    # Site 0 is the apex. The base bond 1→2 defines the +x direction.
+    xy = np.array([[.5, np.sqrt(3)/2], [0., 0.], [1., 0.]])
+    coordinates = np.column_stack((length * xy, np.zeros(3)))
+    triangle = SpinSystem.from_ring([.5]*3, [0.]*3, coordinates=coordinates)
+    response = HubbardExchange(U=U, t=t)  # zero SOC, J(theta) = 4 t² g(theta) / U
+    model = ElectricExchange(triangle, {(b.i, b.j): response for b in triangle.bonds},
+                             spin_unit="eV")
+
+    angles = np.arange(361)
+    frustration = np.empty(angles.size)
+    for k, theta in enumerate(angles):
+        system, _ = model.at_field(angular_field(field, theta))
+        frustration[k] = system.energy_frustration().global_metric
+
+    fig, (geometry, ax) = plt.subplots(
+        1, 2, figsize=(9, 3.8), gridspec_kw={"width_ratios": [1, 3]}, layout="constrained"
+    )
+    outline = xy[[1, 2, 0, 1]]
+    geometry.plot(*outline.T, color="0.35", lw=1.5)
+    geometry.scatter(*xy.T, color="0.2", s=32, zorder=3)
+    for site, (x, y) in enumerate(xy):
+        geometry.text(x, y + (.10 if site == 0 else -.10), str(site), ha="center", va="center")
+    # Draw a representative field angle from site 1, using the base as its reference.
+    direction = angular_field(.78, 35)[:2]
+    geometry.annotate("", xy=direction, xytext=xy[1],
+                      arrowprops={"arrowstyle": "->", "color": "#b34c27", "lw": 2})
+    geometry.text(*direction, r"$\mathbf{E}$", color="#b34c27", va="bottom")
+    geometry.add_patch(Arc(xy[1], .58, .58, theta1=0, theta2=35, color="#b34c27"))
+    geometry.text(.33, .07, r"$\theta$", color="#b34c27")
+    geometry.set(aspect="equal", xlim=(-.13, 1.13), ylim=(-.2, 1.08))
+    geometry.axis("off")
+
+    ax.plot(angles, frustration, color="#146c78", lw=2)
+    ax.set(xlim=(0, 360), xticks=np.arange(0, 361, 60),
+           xlabel=r"Field angle $\theta$ from bond $1\to2$ (degrees)",
+           ylabel=r"Global energy frustration $F^{(E)}$",
+           title=f"Spin-½ Heisenberg triangle    |E| = {field:g} V/Å")
+    ax.ticklabel_format(axis="y", useOffset=False)
+    ax.grid(axis="y", alpha=.22)
+    if show:
+        plt.show()
+    return fig, ax
+
+
 def run_ground_state_diagnostics(system: SpinSystem = triangle_with_DM_half_spin) -> None:
     print_spectrum_summary(system, n_states=min(8, system.total_dim))
     print_ground_state_report(system)
@@ -72,7 +128,7 @@ def run_ground_state_diagnostics(system: SpinSystem = triangle_with_DM_half_spin
 
 def run_scan_point_example(
     system: SpinSystem = triangle_with_DM_half_spin,
-    varied_bond=(0, 1),
+    varied_bond: Union[int, tuple[int, int], Bond] = (0, 1),
     Jprime: float = 12.0,
 ) -> None:
     inspect_scan_point(system, bond=varied_bond, J=Jprime)
@@ -182,7 +238,7 @@ def is_system_frustrated(
     tol: float = 1e-10,
     return_gap: bool = False,
     return_energies: bool = False,
-):
+) -> Union[bool, tuple[bool, float], tuple[bool, float, float], tuple[bool, float, float, float]]:
     """
     Lower-bound energetic criterion:
         frustrated <=> E0 > sum_<ij> e_ij^min
@@ -276,7 +332,7 @@ if __name__ == "__main__":
 
     #run_ground_state_diagnostics()
    # run_scan_point_example()
-    run_frustration_scan_plot()
+    plot_triangle_field_frustration()
     #run_dm_scan_plot()
     #run_dm_scan_plot_dx()
     #run_dm_ratio_scan_plot()
