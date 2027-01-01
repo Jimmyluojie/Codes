@@ -29,6 +29,11 @@ def reference_hamiltonian(system: SpinSystem) -> np.ndarray:
                 product_operator(system.space, {bond.i: left[a], bond.j: right[b]})
                 - product_operator(system.space, {bond.i: left[b], bond.j: right[a]})
             )
+        for a in range(3):
+            for b in range(3):
+                result += bond.gamma[a][b] * product_operator(
+                    system.space, {bond.i: left[a], bond.j: right[b]}
+                )
     return result
 
 
@@ -107,6 +112,15 @@ class HamiltonianTests(unittest.TestCase):
         energy = (np.vdot(psi, np.einsum("ij,j->i", expected, psi)) / np.vdot(psi, psi)).real
         self.assertAlmostEqual(bond_sum, energy)
 
+    def test_systems_with_the_same_spins_share_pair_generators(self) -> None:
+        first = SpinSystem([.5, 1], [Bond(0, 1, .4)])
+        second = SpinSystem([.5, 1], [Bond(0, 1, -.2, (0., 0., .1))])
+        self.assertIs(first.space, second.space)
+        generators = first._pair_generators(0, 1)
+        self.assertIs(generators, second._pair_generators(0, 1))
+        assert_allclose(first.hamiltonian(), reference_hamiltonian(first), atol=1e-14)
+        assert_allclose(second.hamiltonian(), reference_hamiltonian(second), atol=1e-14)
+
     def test_reversing_bond_and_dmi_preserves_hamiltonian(self) -> None:
         forward = SpinSystem([.5, 1], [Bond(0, 1, .7, (.2, -.3, .4))])
         reverse = SpinSystem([.5, 1], [Bond(1, 0, .7, (-.2, .3, -.4))])
@@ -120,6 +134,14 @@ class HamiltonianTests(unittest.TestCase):
         assert_allclose(matrix, reference_hamiltonian(heisenberg), atol=1e-14)
         dmi = SpinSystem([.5, .5], [Bond(0, 1, 1., (0., 0., .2))])
         self.assertEqual(dmi.hamiltonian().dtype, np.complex128)
+        axial = SpinSystem([.5, .5], [Bond(0, 1, .3, gamma=np.diag([.2, .2, .1]))])
+        axial_matrix = axial.hamiltonian()
+        self.assertEqual(axial_matrix.dtype, np.float64)
+        assert_allclose(axial_matrix, axial_matrix.T, atol=1e-14)
+        assert_allclose(axial_matrix, reference_hamiltonian(axial), atol=1e-14)
+        skewed = SpinSystem([.5, .5], [Bond(0, 1, .3, gamma=[[0, .1, 0], [.1, 0, 0], [0, 0, 0]])])
+        self.assertEqual(skewed.hamiltonian().dtype, np.complex128)
+        self.assertGreater(np.max(np.abs(skewed.hamiltonian().imag)), 0.)
 
     def test_known_dimer_spectra_and_frustration(self) -> None:
         for coupling, spectrum, degeneracy in (

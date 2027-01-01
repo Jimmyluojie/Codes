@@ -265,24 +265,19 @@ def is_system_frustrated(
         starts with the frustration flag and then includes the requested values.
     """
     gs = system.ground_state_manifold(eig_tol=tol)
-
-    expected_min_energy = 0.0
-    for bond in system.bonds:
-        evals = np.linalg.eigvalsh(system.local_bond_hamiltonian(bond))
-        expected_min_energy += float(np.real_if_close(evals[0]))
-
-    gap = float(gs.energy - expected_min_energy)
-    if abs(gap) < tol:
-        gap = 0.0
-
+    gap = system.energy_lower_bound_gap(eig_tol=tol)
     frustrated = bool(gap > tol)
 
-    if return_gap and return_energies:
-        return frustrated, gap, float(gs.energy), float(expected_min_energy)
+    if return_energies:
+        expected_min_energy = 0.0
+        for bond in system.bonds:
+            evals = np.linalg.eigvalsh(system.local_bond_hamiltonian(bond))
+            expected_min_energy += float(np.real_if_close(evals[0]))
+        if return_gap:
+            return frustrated, gap, float(gs.energy), float(expected_min_energy)
+        return frustrated, float(gs.energy), float(expected_min_energy)
     if return_gap:
         return frustrated, gap
-    if return_energies:
-        return frustrated, float(gs.energy), float(expected_min_energy)
     return frustrated
 
 
