@@ -335,11 +335,14 @@ the analytical result in the electric-field regression tests.
 ## Numerical scope
 
 The Hilbert-space dimension is `d = product(2*s_i + 1)`. Hamiltonians and
-eigensolvers are dense. With DMI the matrix is complex128 and needs about
-`16*d*d` bytes; pure Heisenberg exchange is stored as a real symmetric
-float64 matrix (`8*d*d` bytes). Diagonalization needs additional working
+eigensolvers are dense. With DMI, or with a symmetric-exchange entry that
+multiplies a single `S^y`, the matrix is complex128 and needs about
+`16*d*d` bytes. Heisenberg exchange, including the real gamma components
+`xx`, `yy`, `zz`, `xz`, and `zx`, is stored as a real symmetric float64
+matrix (`8*d*d` bytes). Diagonalization needs additional working
 memory. Keep calculations to small systems. Coupling scans reuse the bond
-terms that do not change.
+terms that do not change. Systems with the same local spins share the
+two-site operator caches.
 
 When total `S_z` is conserved, the solver automatically uses magnetization
 blocks. Large sectors are screened by their lowest energies before computing

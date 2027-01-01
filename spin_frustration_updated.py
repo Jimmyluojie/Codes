@@ -71,6 +71,12 @@ def spin_matrices(j: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
 ZERO_TENSOR = ((0., 0., 0.),) * 3
 
 
+@lru_cache(maxsize=64)
+def _hilbert_space(spins: Tuple[float, ...]) -> "SpinHilbertSpace":
+    """Reuse operator caches for every system built on the same spin tuple."""
+    return SpinHilbertSpace(spins)
+
+
 @dataclass(frozen=True)
 class Bond:
     """
@@ -160,8 +166,60 @@ class SpinHilbertSpace:
         self._site_ops_cache: Dict[Tuple[int, str], np.ndarray] = {}         #cache for site operators S_axis(site)
         self._pair_permutation_cache: Dict[Tuple[int, int], Tuple[Tuple[int, ...], Tuple[int, ...], int]] = {}
         self._scatter_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray]] = {}
+        self._pair_gen_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._exchange_tensor_cache: Dict[Tuple[int, int], Tuple[Tuple[np.ndarray, ...], ...]] = {}
+        self._sz_groups_cache: Optional[Tuple[Tuple[float, np.ndarray], ...]] = None
         self._total_sz_diag: Optional[np.ndarray] = None
         self._site_sz_diag: Optional[Tuple[np.ndarray, ...]] = None
+
+    def pair_generators(self, i: int, j: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Local operators (S_i·S_j, D_x, D_y, D_z) on H_i ⊗ H_j.
+
+        The three Dzyaloshinskii–Moriya generators are the Cartesian pieces of
+        S_i × S_j, so a bond Hamiltonian is the linear combination
+        J * dot + Dx * gx + Dy * gy + Dz * gz.
+        """
+        i = _validate_site_index(i, self.n_sites)
+        j = _validate_site_index(j, self.n_sites)
+        key = (i, j)
+        cached = self._pair_gen_cache.get(key)
+        if cached is not None:
+            return cached
+
+        _, sxi, syi, szi = self.local_spin_matrices(i)
+        _, sxj, syj, szj = self.local_spin_matrices(j)
+        dot = np.kron(sxi, sxj) + np.kron(syi, syj) + np.kron(szi, szj)
+        gx = np.kron(syi, szj) - np.kron(szi, syj)
+        gy = np.kron(szi, sxj) - np.kron(sxi, szj)
+        gz = np.kron(sxi, syj) - np.kron(syi, sxj)
+        cached = (dot, gx, gy, gz)
+        self._pair_gen_cache[key] = cached
+        return cached
+
+    def exchange_tensor_products(self, i: int, j: int) -> Tuple[Tuple[np.ndarray, ...], ...]:
+        """Local matrices S_i^a ⊗ S_j^b for the symmetric exchange tensor."""
+        i = _validate_site_index(i, self.n_sites)
+        j = _validate_site_index(j, self.n_sites)
+        key = (i, j)
+        cached = self._exchange_tensor_cache.get(key)
+        if cached is not None:
+            return cached
+        left = self.local_spin_matrices(i)[1:]
+        right = self.local_spin_matrices(j)[1:]
+        cached = tuple(tuple(np.kron(left[a], right[b]) for b in range(3)) for a in range(3))
+        self._exchange_tensor_cache[key] = cached
+        return cached
+
+    def sz_groups(self) -> Tuple[Tuple[float, np.ndarray], ...]:
+        """Product-basis indices of each exact total-Sz sector."""
+        if self._sz_groups_cache is None:
+            ms_diag = self.total_sz_diagonal()
+            unique_ms = np.unique(np.rint(2.0 * ms_diag).astype(int)) / 2.0
+            self._sz_groups_cache = tuple(
+                (float(ms), np.flatnonzero(ms_diag == ms)) for ms in unique_ms
+            )
+        return self._sz_groups_cache
 
     def local_spin_matrices(self, site: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         site = _validate_site_index(site, self.n_sites)
@@ -377,7 +435,8 @@ class SpinSystem:
         self, spins: Sequence[float], bonds: Sequence[Bond], *,
         coordinates: Optional[Union[Sequence[Sequence[float]], np.ndarray]] = None,
     ) -> None:
-        self.space = SpinHilbertSpace(spins)
+        validated = tuple(_validate_spin(s) for s in spins)
+        self.space = _hilbert_space(validated)
         self.bonds = tuple(bonds)
         self._validate_bonds()
         self.coordinates = None
@@ -389,8 +448,6 @@ class SpinSystem:
 
         self._hamiltonian_cache: Optional[np.ndarray] = None
         self._gs_cache: Dict[Tuple[bool, float, float], GroundStateManifold] = {}
-        self._pair_gen_cache: Dict[Tuple[int, int], Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-        self._sz_groups_cache: Optional[Tuple[Tuple[float, np.ndarray], ...]] = None
         self._local_projector_cache: Dict[Tuple[Bond, float], np.ndarray] = {}
         self._local_bond_h_cache: Dict[Bond, np.ndarray] = {}
 
@@ -465,27 +522,8 @@ class SpinSystem:
         return conserved
 
     def _pair_generators(self, i: int, j: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Local operators (S_i·S_j, D_x, D_y, D_z) on H_i ⊗ H_j.
-
-        The three Dzyaloshinskii–Moriya generators are the Cartesian pieces of
-        S_i × S_j, so a bond Hamiltonian is the linear combination
-        J * dot + Dx * gx + Dy * gy + Dz * gz.
-        """
-        key = (int(i), int(j))
-        cached = self._pair_gen_cache.get(key)
-        if cached is not None:
-            return cached
-
-        _, sxi, syi, szi = self.space.local_spin_matrices(i)
-        _, sxj, syj, szj = self.space.local_spin_matrices(j)
-        dot = np.kron(sxi, sxj) + np.kron(syi, syj) + np.kron(szi, szj)
-        gx = np.kron(syi, szj) - np.kron(szi, syj)
-        gy = np.kron(szi, sxj) - np.kron(sxi, szj)
-        gz = np.kron(sxi, syj) - np.kron(syi, sxj)
-        cached = (dot, gx, gy, gz)
-        self._pair_gen_cache[key] = cached
-        return cached
+        """Local operators (S_i·S_j, D_x, D_y, D_z) on H_i ⊗ H_j."""
+        return self.space.pair_generators(i, j)
 
     def local_bond_hamiltonian(self, bond: Bond) -> np.ndarray:
         """
@@ -503,20 +541,26 @@ class SpinSystem:
             Hloc += Dx * gx + Dy * gy + Dz * gz
 
         if bond.gamma != ZERO_TENSOR:
-            left = self.space.local_spin_matrices(bond.i)[1:]
-            right = self.space.local_spin_matrices(bond.j)[1:]
+            tensors = self.space.exchange_tensor_products(bond.i, bond.j)
             for a, row in enumerate(bond.gamma):
                 for b, coefficient in enumerate(row):
                     if coefficient:
-                        Hloc += coefficient * np.kron(left[a], right[b])
+                        Hloc += coefficient * tensors[a][b]
         self._local_bond_h_cache[key] = Hloc
         return Hloc
 
     def _hamiltonian_dtype(self, bonds: Optional[Sequence[Bond]] = None) -> np.dtype:
-        """Pure Heisenberg exchange is real symmetric; any DMI term is complex."""
+        """
+        Real storage is valid for Heisenberg exchange and for gamma components
+        that never multiply a single S^y. A DMI term, or a gamma entry with
+        exactly one y index, makes the matrix complex.
+        """
         bonds = self.bonds if bonds is None else bonds
         for bond in bonds:
-            if any(bond.D) or bond.gamma != ZERO_TENSOR:
+            if any(bond.D):
+                return np.dtype(np.complex128)
+            gamma = bond.gamma
+            if gamma[0][1] or gamma[1][0] or gamma[1][2] or gamma[2][1]:
                 return np.dtype(np.complex128)
         return np.dtype(np.float64)
 
@@ -570,13 +614,7 @@ class SpinSystem:
 
     def _sz_groups(self) -> Tuple[Tuple[float, np.ndarray], ...]:
         """Product-basis indices of each exact total-Sz sector."""
-        if self._sz_groups_cache is None:
-            ms_diag = self.space.total_sz_diagonal()
-            unique_ms = np.unique(np.rint(2.0 * ms_diag).astype(int)) / 2.0
-            self._sz_groups_cache = tuple(
-                (float(ms), np.flatnonzero(ms_diag == ms)) for ms in unique_ms
-            )
-        return self._sz_groups_cache
+        return self.space.sz_groups()
 
     def restrict_to_ms(self, H: np.ndarray, ms_target: float, tol: float = 1e-12) -> Tuple[np.ndarray, np.ndarray]:
         """Return a conserved Ms block and its product-basis indices.

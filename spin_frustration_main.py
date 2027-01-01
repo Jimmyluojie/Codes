@@ -1079,21 +1079,25 @@ def infer_kahn_ms_target(
             "explicit state-based observable instead."
         )
 
-    H = system.hamiltonian()
-    ms_diag = system.space.total_sz_diagonal()
-    sector_mins = []
-    for ms in _kahn_unique_ms_values(system):
-        idx = np.flatnonzero(np.abs(ms_diag - ms) < 10 * ms_tol)
-        if idx.size == 0:
-            continue
-        evals = np.linalg.eigvalsh(H[np.ix_(idx, idx)])
-        sector_mins.append((float(np.real_if_close(evals[0])), float(ms)))
+    # The ground manifold already identifies every sector that reaches E0.
+    # Reuse it so a later energy-frustration call does not diagonalize again.
+    ground = system.ground_state_manifold(eig_tol=eig_tol, ms_tol=ms_tol)
+    candidate_ms = []
+    for vector in ground.vectors:
+        weights = np.abs(vector) ** 2
+        sector_ms, sector_weight = max(
+            (
+                (ms, float(weights[idx].sum()))
+                for ms, idx in system.space.sz_groups()
+            ),
+            key=lambda item: item[1],
+        )
+        if sector_weight <= 0:
+            raise RuntimeError("No Ms sector could be diagonalized.")
+        candidate_ms.append(sector_ms)
 
-    if not sector_mins:
+    if not candidate_ms:
         raise RuntimeError("No Ms sector could be diagonalized.")
-
-    global_min = min(E for E, _ in sector_mins)
-    candidate_ms = [ms for E, ms in sector_mins if abs(E - global_min) < eig_tol]
     return float(max(candidate_ms))
 
 
